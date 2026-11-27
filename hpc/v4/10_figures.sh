@@ -1,0 +1,22 @@
+#!/bin/bash
+#SBATCH --job-name=gnn_10_figures
+#SBATCH --account=jfe4_cr_default
+#SBATCH --partition=basic
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=8G
+#SBATCH --time=01:00:00
+#SBATCH --output=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/logs/v4_10_figures_%j.out
+#SBATCH --error=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/logs/v4_10_figures_%j.err
+# Part of the 2026-11-27 fix rerun. Writes only to outputs_v4/ (and, for
+# 00_patch_inputs, adds two alliance CSVs + fills lat/lon with a backup).
+set -euo pipefail
+cd /storage/group/LiberalArts/default/jfe4_collab/GNN_forecast
+mkdir -p logs outputs_v4
+source hpc/activate.sh
+export PYTHONHASHSEED=123
+export PYTHONPATH=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/src:${PYTHONPATH:-}
+echo "Start: $(date)  commit: $(git rev-parse --short HEAD)"
+python scripts/16_make_paper_figures.py --outputs-dir outputs_v4 --figures-dir outputs_v4/figures
+echo "Done: $(date)"

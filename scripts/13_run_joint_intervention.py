@@ -122,7 +122,13 @@ def main() -> None:
         scenario = replace(scenario, layer_name=layer_name_check)
 
         print(f"\n=== {scenario.label} ===")
-        result = run_joint_intervention(encoder, dataset, feat_set, scenario)
+        try:
+            result = run_joint_intervention(encoder, dataset, feat_set, scenario)
+        except ValueError as e:
+            # Fix 2026-11-27: a scenario whose edge toggle is a no-op
+            # (e.g. removing a tie that is not coded) is skipped, not run.
+            print(f"  SKIP {e}")
+            continue
         print(f"  delta_feature_only: {result.delta_feature_only:+.4f}")
         print(f"  delta_edge_only:    {result.delta_edge_only:+.4f}")
         print(f"  delta_joint:        {result.delta_joint:+.4f}")

@@ -61,6 +61,9 @@ def main() -> None:
     ap.add_argument("--focal-year", type=int, default=None,
                     help="Year at which to perturb (default: end_year).")
     ap.add_argument("--symmetric-n-edges", type=int, default=5)
+    ap.add_argument("--mode", choices=["dyad", "partner_k"], default="dyad",
+                    help="dyad: toggle each focal-partner tie (headline). "
+                         "partner_k: k random partner ties (robustness).")
     ap.add_argument("--out-dir", default="outputs/multi_focal_edge")
     ap.add_argument("--top-k", type=int, default=30,
                     help="Top-K wedges per focal pair to save in top_k_wedges.csv.")
@@ -123,6 +126,7 @@ def main() -> None:
         focal_ccodes=focal_ccodes,
         focal_year=args.focal_year,
         symmetric_n_edges=args.symmetric_n_edges,
+        mode=args.mode,
     )
     sweep_path = out_dir / "sweep_long.csv"
     long_df.to_csv(sweep_path, index=False)

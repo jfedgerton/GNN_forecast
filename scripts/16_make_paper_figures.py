@@ -192,9 +192,13 @@ def fig_top_wedge_edges(outputs_dir: Path, figures_dir: Path) -> None:
         sub = df[(df["focal_a_ccode"] == p["focal_a_ccode"])
                  & (df["focal_b_ccode"] == p["focal_b_ccode"])]
         sub = sub.head(15).copy()  # top-15 only
-        sub["label"] = (sub["partner_ccode"].astype(str)
-                        + "/" + sub["layer_name"]
-                        + "/" + sub["operation"])
+        # Dyad-mode sweeps (2026-11-27) carry the toggled focal; label the
+        # tie as focal-partner so the bar names the actual edge changed.
+        if "toggle_focal_ccode" in sub.columns and (sub["toggle_focal_ccode"] >= 0).any():
+            tie = sub["toggle_focal_ccode"].astype(int).astype(str) + "-" + sub["partner_ccode"].astype(str)
+        else:
+            tie = sub["partner_ccode"].astype(str)
+        sub["label"] = tie + "/" + sub["layer_name"] + "/" + sub["operation"]
         sub = sub.iloc[::-1]  # so top is at top
         ax.barh(sub["label"], sub["wedge"],
                 color=["C0" if w >= 0 else "C3" for w in sub["wedge"]])
@@ -236,13 +240,14 @@ def fig_focal_scatter_usa_chn(outputs_dir: Path, figures_dir: Path) -> None:
         print(f"  skip focal_scatter_usa_chn: {path} not found")
         return
     df = pd.read_csv(path)
-    usa = df[df["focal_ccode"] == 2][["partner_ccode", "layer_name", "operation",
-                                      "delta_centroid"]].rename(
+    if "toggle_focal_ccode" not in df.columns:
+        df["toggle_focal_ccode"] = -1
+    keys = ["toggle_focal_ccode", "partner_ccode", "layer_name", "operation"]
+    usa = df[df["focal_ccode"] == 2][keys + ["delta_centroid"]].rename(
         columns={"delta_centroid": "delta_USA"})
-    chn = df[df["focal_ccode"] == 710][["partner_ccode", "layer_name", "operation",
-                                        "delta_centroid"]].rename(
+    chn = df[df["focal_ccode"] == 710][keys + ["delta_centroid"]].rename(
         columns={"delta_centroid": "delta_CHN"})
-    paired = usa.merge(chn, on=["partner_ccode", "layer_name", "operation"])
+    paired = usa.merge(chn, on=keys, validate="one_to_one")
     if paired.empty:
         print("  skip focal_scatter_usa_chn: no paired USA/CHN rows")
         return
@@ -389,11 +394,21 @@ def fig_edge_forecast_scenarios(outputs_dir: Path, figures_dir: Path) -> None:
     """Baseline vs each edge-counterfactual trajectory, faceted by focal."""
     base_path = outputs_dir / "forecast" / "baseline_trajectories.csv"
     cf_path = outputs_dir / "forecast" / "edge_scenario_trajectories.csv"
-    if not (base_path.exists() and cf_path.exists()):
-        print(f"  skip edge_forecast_scenarios: missing {base_path} or {cf_path}")
+    if not cf_path.exists():
+        print(f"  skip edge_forecast_scenarios: missing {cf_path}")
         return
-    base = pd.read_csv(base_path)
     cf = pd.read_csv(cf_path)
+    if "focal_centroid_dist_baseline" in cf.columns:
+        # Script 15 (2026-11-27) writes the paired baseline itself; the
+        # old baseline_trajectories.csv came from an archived script.
+        base = (cf[["focal_name", "year", "focal_centroid_dist_baseline"]]
+                .drop_duplicates(["focal_name", "year"])
+                .rename(columns={"focal_centroid_dist_baseline": "focal_centroid_dist"}))
+    elif base_path.exists():
+        base = pd.read_csv(base_path)
+    else:
+        print(f"  skip edge_forecast_scenarios: missing {base_path}")
+        return
     focals = sorted(cf["focal_name"].unique())
     n = len(focals)
     rows_n = (n + 1) // 2

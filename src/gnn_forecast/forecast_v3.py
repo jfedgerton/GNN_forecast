@@ -251,6 +251,10 @@ class ForecastScenarioResult:
     # Combined observed + forecasted embeddings (long-form)
     trajectory_baseline: pd.DataFrame
     trajectory_counterfactual: pd.DataFrame
+    # Added 2026-11-27 for edge scenarios: which observed years the
+    # perturbation actually changed (empty = the scenario was a no-op).
+    years_changed: List[int] = field(default_factory=list)
+    years_skipped: List[int] = field(default_factory=list)
 
 
 def run_scenario_forecast(
@@ -306,18 +310,24 @@ def run_scenario_forecast(
 class EdgeScenarioConfig:
     """One edge-perturbation forecast scenario.
 
-    The perturbation is applied at perturb_year (within the observed
-    window), and the GRU then rolls embeddings forward to the
-    forecast horizon. This is the paper #1 edge-counterfactual story
-    (no future edges; perturb in observed years, roll dynamics forward).
+    Fix 2026-11-27: the scenario now toggles the NAMED focal-partner dyad
+    (both directions) in `layer_name`, and applies it to every observed
+    year from `perturb_start_year` through the last observed year. By
+    default that is the whole GRU input window (last seq_len years), so
+    the GRU sees a counterfactual history rather than one altered year
+    followed by unaltered ones. The old version perturbed 2016 only and
+    edited k ties around the partner chosen by ccode order, so e.g.
+    "USA loses JPN alliance" never removed the USA-Japan tie.
     """
     label: str
     focal_ccode: int
     partner_ccode: int
     layer_name: str
-    operation: str               # "remove" or "add"
-    perturb_year: int = 2016     # year at which to apply the edge perturbation
-    symmetric_n_edges: int = 5
+    operation: str                       # "remove" or "add"
+    perturb_start_year: Optional[int] = None   # None -> last_year - seq_len + 1
+    # Kept for backward compatibility with old configs; ignored.
+    perturb_year: Optional[int] = None
+    symmetric_n_edges: int = 1
 
 
 def run_edge_scenario_forecast(
@@ -329,17 +339,22 @@ def run_edge_scenario_forecast(
     forecast_until_year: int = 2040,
     seq_len: int = 5,
     device: Optional[torch.device] = None,
+    strict: bool = True,
 ) -> ForecastScenarioResult:
     """Edge-perturbation analog of run_scenario_forecast.
 
-    Builds the baseline embedding sequence by encoding observed years.
-    For the counterfactual: at perturb_year, replaces that year's
-    edges in the targeted layer with a symmetric add/remove of k edges
-    involving partner_idx, re-encodes that single snapshot, substitutes
-    it into the embedding sequence, then rolls the GRU forward to
-    forecast_until_year. Pre-perturb-year embeddings are unchanged.
+    Baseline: encode every observed year, roll the GRU forward.
+    Counterfactual: for each observed year in [start, last_year], toggle
+    the focal-partner dyad in config.layer_name and re-encode that year;
+    then roll the GRU forward from the counterfactual window.
+
+    A year is skipped (and listed in years_skipped) if the layer has no
+    data that year (layer_mask False) or the operation is a no-op there
+    (removing a tie that does not exist, adding one that does). With
+    strict=True, a scenario that changes NO year raises ValueError, so a
+    mislabelled scenario cannot silently report a near-zero effect.
     """
-    from gnn_forecast.edge_intervention import _modify_edges_symmetric
+    from gnn_forecast.edge_intervention import toggle_dyad
 
     if device is None:
         device = next(encoder.parameters()).device
@@ -347,31 +362,48 @@ def run_edge_scenario_forecast(
         raise ValueError(f"focal_ccode {config.focal_ccode} not in dataset")
     if config.partner_ccode not in dataset.ccode_to_idx:
         raise ValueError(f"partner_ccode {config.partner_ccode} not in dataset")
+    if config.operation not in ("add", "remove"):
+        raise ValueError(f"operation must be add/remove, got {config.operation!r}")
     focal_idx = dataset.ccode_to_idx[config.focal_ccode]
     partner_idx = dataset.ccode_to_idx[config.partner_ccode]
 
-    perturb_year = config.perturb_year
-    if perturb_year not in dataset.snapshots:
-        perturb_year = dataset.years[-1]
+    last_year = dataset.years[-1]
+    start = config.perturb_start_year
+    if start is None:
+        start = last_year - seq_len + 1
+    perturb_years = [y for y in dataset.years if start <= y <= last_year]
 
-    # Baseline encoding (no perturbation)
     base_emb = encode_history(encoder, dataset, feat_set.by_year, device=device)
-
-    # Counterfactual: re-encode perturb_year with modified edges; copy other years
-    snap = dataset.snapshots[perturb_year]
-    nf = feat_set.by_year[perturb_year].to(device)
-    base_ei = {k: v.to(device) for k, v in snap.edge_indices.items()}
-    base_ew = {k: v.to(device) for k, v in snap.edge_weights.items()}
-    mod_ei, mod_ew = _modify_edges_symmetric(
-        base_ei, base_ew, config.layer_name, partner_idx, config.operation,
-        config.symmetric_n_edges, dataset.num_nodes, device,
-    )
-    encoder.eval()
-    with torch.no_grad():
-        cf_perturb_emb = encoder(nf, mod_ei, mod_ew, snap.layer_mask).detach().cpu()
-
     cf_emb = dict(base_emb)
-    cf_emb[perturb_year] = cf_perturb_emb
+    years_changed: List[int] = []
+    years_skipped: List[int] = []
+    encoder.eval()
+    for y in perturb_years:
+        snap = dataset.snapshots[y]
+        if not snap.layer_mask.get(config.layer_name, False):
+            years_skipped.append(y)
+            continue
+        base_ei = {k: v.to(device) for k, v in snap.edge_indices.items()}
+        base_ew = {k: v.to(device) for k, v in snap.edge_weights.items()}
+        mod_ei, mod_ew, changed = toggle_dyad(
+            base_ei, base_ew, config.layer_name, focal_idx, partner_idx,
+            config.operation, device,
+        )
+        if not changed:
+            years_skipped.append(y)
+            continue
+        nf = feat_set.by_year[y].to(device)
+        with torch.no_grad():
+            cf_emb[y] = encoder(nf, mod_ei, mod_ew, snap.layer_mask).detach().cpu()
+        years_changed.append(y)
+
+    if not years_changed:
+        msg = (f"{config.label}: {config.operation} {config.focal_ccode}-"
+               f"{config.partner_ccode} in {config.layer_name} changed no year in "
+               f"{perturb_years} (layer missing or tie state already matches).")
+        if strict:
+            raise ValueError(msg)
+        print("  WARNING " + msg)
 
     base_fcst = rollout_forecast(gru, base_emb, forecast_until_year, seq_len)
     cf_fcst = rollout_forecast(gru, cf_emb, forecast_until_year, seq_len)
@@ -389,34 +421,43 @@ def run_edge_scenario_forecast(
         focal_idx=focal_idx,
         trajectory_baseline=base_traj,
         trajectory_counterfactual=cf_traj,
+        years_changed=years_changed,
+        years_skipped=years_skipped,
     )
 
 
-# Pre-baked edge scenarios for the four-focal set. Each removes a key
-# bilateral tie at year 2016 and rolls forward to 2040.
+# Pre-baked edge scenarios for the four-focal set. Each toggles one named
+# bilateral tie over the GRU input window (2012-2016 by default) and rolls
+# forward to 2040. Labels no longer say "2016" because the perturbation
+# now spans the window. Scenarios whose tie state does not match the
+# operation (e.g. removing an alliance ATOP does not code) raise in
+# run_edge_scenario_forecast(strict=True); script 15 catches and logs them.
+# UNVERIFIED: whether each of these ties exists in 2012-2016 in the
+# processed layers. Kinne DCA data may end before 2012, in which case the
+# IND-USA DCA scenario is skipped.
 EDGE_SCENARIOS: List[EdgeScenarioConfig] = [
     EdgeScenarioConfig(
-        label="USA_loses_KOR_alliance_2016",
+        label="USA_loses_KOR_defensive_alliance",
         focal_ccode=2, partner_ccode=732,
         layer_name="defensive_alliances", operation="remove",
     ),
     EdgeScenarioConfig(
-        label="USA_loses_JPN_alliance_2016",
+        label="USA_loses_JPN_defensive_alliance",
         focal_ccode=2, partner_ccode=740,
         layer_name="defensive_alliances", operation="remove",
     ),
     EdgeScenarioConfig(
-        label="CHN_gains_USA_FTA_2016",
+        label="CHN_gains_USA_FTA",
         focal_ccode=710, partner_ccode=2,
         layer_name="fta", operation="add",
     ),
     EdgeScenarioConfig(
-        label="RUS_loses_CHN_alliance_2016",
+        label="RUS_loses_CHN_defensive_alliance",
         focal_ccode=365, partner_ccode=710,
         layer_name="defensive_alliances", operation="remove",
     ),
     EdgeScenarioConfig(
-        label="IND_gains_USA_dca_2016",
+        label="IND_gains_USA_DCA",
         focal_ccode=750, partner_ccode=2,
         layer_name="dca", operation="add",
     ),

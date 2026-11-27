@@ -3,12 +3,16 @@
 
 Replaces the regime-shock counterfactual forecasts (which were archived
 as paper #2 work) with edge-perturbation forecasts: each scenario
-removes (or adds) a key bilateral tie in year 2016 and rolls the GRU
-forward to 2040 from the resulting embedding sequence.
+toggles one named bilateral tie (both directions) in every year of the
+GRU input window (2012-2016 by default) and rolls the GRU forward to
+2040. Fix 2026-11-27: previously only 2016 was perturbed, and the edited
+ties were chosen by ccode order rather than the named focal-partner tie.
 
 Inputs:  outputs/diagnostic_v3/diagnostic_v3_encoder.pt
          outputs/forecast/gru_weights.pt
-Output:  outputs/forecast/edge_scenario_trajectories.csv
+Output:  <out-dir>/edge_scenario_trajectories.csv  (baseline + cf rows,
+                                                    plus delta vs baseline)
+         <out-dir>/edge_scenario_audit.csv         (years changed/skipped)
 """
 from __future__ import annotations
 
@@ -83,27 +87,54 @@ def main() -> None:
     print(f"Loaded encoder + GRU. Forecast horizon: {dataset.years[-1] + 1}-{args.forecast_until}")
 
     rows = []
+    audit = []
     for scenario in EDGE_SCENARIOS:
         if scenario.focal_ccode not in dataset.ccode_to_idx \
            or scenario.partner_ccode not in dataset.ccode_to_idx \
            or scenario.layer_name not in dataset.layer_names:
-            print(f"  SKIP {scenario.label}")
+            print(f"  SKIP {scenario.label} (node or layer not in dataset)")
+            audit.append({"scenario": scenario.label, "status": "skipped_missing",
+                          "years_changed": "", "years_skipped": ""})
             continue
         print(f"  forecasting {scenario.label} ...")
-        result = run_edge_scenario_forecast(
-            encoder, gru, dataset, feat_set, scenario,
-            forecast_until_year=args.forecast_until, seq_len=seq_len,
-        )
+        try:
+            result = run_edge_scenario_forecast(
+                encoder, gru, dataset, feat_set, scenario,
+                forecast_until_year=args.forecast_until, seq_len=seq_len,
+                strict=True,
+            )
+        except ValueError as e:
+            print(f"  SKIP {e}")
+            audit.append({"scenario": scenario.label, "status": "skipped_noop",
+                          "years_changed": "", "years_skipped": ""})
+            continue
+        print(f"    changed years {result.years_changed}; skipped {result.years_skipped}")
+        audit.append({"scenario": scenario.label, "status": "ok",
+                      "years_changed": " ".join(map(str, result.years_changed)),
+                      "years_skipped": " ".join(map(str, result.years_skipped))})
+        base = result.trajectory_baseline.copy()
         cf = result.trajectory_counterfactual.copy()
-        cf["focal_ccode"] = scenario.focal_ccode
-        cf["focal_name"] = MAJOR_POWER_CCODES.get(scenario.focal_ccode, str(scenario.focal_ccode))
-        rows.append(cf)
+        # Pair cf with baseline by year so the effect is explicit.
+        key = [c for c in ("year",) if c in cf.columns]
+        val_cols = [c for c in cf.columns if c not in ("year", "scenario")
+                    and pd.api.types.is_numeric_dtype(cf[c])]
+        merged = cf.merge(base[key + val_cols], on=key, suffixes=("", "_baseline"))
+        for c in val_cols:
+            merged[f"delta_{c}"] = merged[c] - merged[f"{c}_baseline"]
+        merged["focal_ccode"] = scenario.focal_ccode
+        merged["partner_ccode"] = scenario.partner_ccode
+        merged["layer_name"] = scenario.layer_name
+        merged["operation"] = scenario.operation
+        merged["focal_name"] = MAJOR_POWER_CCODES.get(scenario.focal_ccode, str(scenario.focal_ccode))
+        rows.append(merged)
 
+    pd.DataFrame(audit).to_csv(out_dir / "edge_scenario_audit.csv", index=False)
+    if not rows:
+        raise RuntimeError("No edge scenario produced a change; see edge_scenario_audit.csv")
     df = pd.concat(rows, ignore_index=True)
     out_path = out_dir / "edge_scenario_trajectories.csv"
     df.to_csv(out_path, index=False)
     print(f"\nWrote {out_path} ({len(df)} rows across {df['scenario'].nunique()} scenarios)")
-
 
 if __name__ == "__main__":
     main()

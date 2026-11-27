@@ -2,9 +2,21 @@
 """Ensemble UQ + bootstrap CIs (paper §5.4).
 
 Train M=10 R-GCN encoders with seeds 123-132, run multi_focal_edge_sweep
-on each, aggregate per-cell to get mean / 2.5% / 97.5% percentile-
-bootstrap CIs on every wedge. Flag cells whose CI excludes zero as
-"significant".
+on each, and summarise the across-seed spread of every cell.
+
+Fix 2026-11-27:
+  * Sweep uses dyad-toggle mode by default (--mode partner_k for the
+    random-target robustness check).
+  * The 2.5/97.5 percentiles over 10 seeds are an ENSEMBLE SPREAD, not a
+    bootstrap CI (with 10 draws they are close to min/max). Columns are
+    kept under their old names for figure code, and a one-sample t-test
+    across seeds plus a Benjamini-Hochberg FDR adjustment over all cells
+    is added (sig_fdr_*).
+  * The old log printed len(top)=20 as if it were the significant count;
+    the true count (560 of 6360 in the May run) is now printed and saved.
+  * Wedges (delta_a - delta_b) are now aggregated across seeds too; the
+    old file aggregated per-focal deltas and called them wedges.
+  * Partner degree counts each undirected dyad once (edges are mirrored).
 
 Outputs:
   outputs/uncertainty/ensemble_seed{S}_sweep.csv     (per-seed long-form)
@@ -30,8 +42,9 @@ from gnn_forecast.heterogeneous_model import (
 )
 from gnn_forecast.node_features import load_node_features
 from gnn_forecast.edge_intervention import (
-    multi_focal_edge_sweep, pairwise_wedges,
+    multi_focal_edge_sweep, pairwise_wedges, unique_dyad_degree,
 )
+from scipy import stats
 from gnn_forecast.counterfactual import FOUR_FOCAL_CCODES
 
 SEED = 123
@@ -60,6 +73,8 @@ def main() -> None:
                           "states and other low-degree nodes whose 'add'-edge "
                           "perturbations produce sparse-layer artifacts rather "
                           "than substantively meaningful counterfactuals."))
+    ap.add_argument("--mode", choices=["dyad", "partner_k"], default="dyad")
+    ap.add_argument("--fdr-q", type=float, default=0.05)
     ap.add_argument("--out-dir", default="outputs/uncertainty")
     args = ap.parse_args()
 
@@ -105,13 +120,9 @@ def main() -> None:
     for layer_name, ei in snap.edge_indices.items():
         if not snap.layer_mask.get(layer_name, False):
             continue
-        if ei.numel() == 0:
-            continue
-        endpoints = ei.flatten().cpu().tolist()
-        for n_idx in endpoints:
-            cc = idx_to_ccode.get(int(n_idx))
-            if cc is not None:
-                degree_total[cc] += 1
+        deg = unique_dyad_degree(ei, dataset.num_nodes)
+        for n_idx, d in enumerate(deg):
+            degree_total[idx_to_ccode[n_idx]] += int(d)
     focal_set = set(focal_ccodes)
     all_partners = [cc for cc in dataset.ccode_to_idx.keys() if cc not in focal_set]
     filtered_partners = sorted([
@@ -160,6 +171,8 @@ def main() -> None:
             partner_ccodes=filtered_partners,
             symmetric_n_edges=args.symmetric_n_edges,
             progress_every=10_000,
+            mode=args.mode,
+            seed=seed,
         )
         long_df["seed"] = seed
         long_df["best_link_auc"] = result.best_link_auc
@@ -171,39 +184,92 @@ def main() -> None:
     # Combine across seeds, aggregate per (partner, layer, op, focal)
     print(f"\n=== Aggregating ensemble ({len(per_seed_sweeps)} members) ===")
     combined = pd.concat(per_seed_sweeps, ignore_index=True)
-    group_cols = ["partner_ccode", "layer_name", "operation", "focal_ccode"]
-    agg = (
-        combined.groupby(group_cols)
-        .agg(
-            delta_centroid_mean=("delta_centroid", "mean"),
-            delta_centroid_lo=("delta_centroid", lambda x: float(np.percentile(x, 2.5))),
-            delta_centroid_hi=("delta_centroid", lambda x: float(np.percentile(x, 97.5))),
-            delta_centroid_sd=("delta_centroid", "std"),
-            delta_cosine_mean=("delta_cosine", "mean"),
-            delta_cosine_lo=("delta_cosine", lambda x: float(np.percentile(x, 2.5))),
-            delta_cosine_hi=("delta_cosine", lambda x: float(np.percentile(x, 97.5))),
-            n_seeds=("seed", "count"),
-        )
-        .reset_index()
-    )
+    group_cols = ["toggle_focal_ccode", "partner_ccode", "layer_name",
+                  "operation", "focal_ccode"]
+
+    def _summarise(df: pd.DataFrame, keys: List[str], cols: List[str]) -> pd.DataFrame:
+        g = df.groupby(keys)
+        out = g.size().rename("n_seeds").to_frame()
+        for c in cols:
+            x = g[c]
+            out[f"{c}_mean"] = x.mean()
+            out[f"{c}_sd"] = x.std(ddof=1)
+            out[f"{c}_lo"] = x.quantile(0.025)
+            out[f"{c}_hi"] = x.quantile(0.975)
+            # one-sample t-test of mean == 0 across seeds (seed = unit)
+            se = out[f"{c}_sd"] / np.sqrt(out["n_seeds"])
+            t = out[f"{c}_mean"] / se.replace(0, np.nan)
+            p = 2 * stats.t.sf(np.abs(t), df=out["n_seeds"] - 1)
+            out[f"{c}_p"] = np.where(np.isnan(p), 1.0, p)
+        return out.reset_index()
+
+    def _bh(p: np.ndarray, q: float) -> np.ndarray:
+        """Benjamini-Hochberg: boolean reject vector at FDR q."""
+        p = np.asarray(p, dtype=float)
+        m = len(p)
+        if m == 0:
+            return np.zeros(0, dtype=bool)
+        order = np.argsort(p)
+        thresh = q * (np.arange(1, m + 1) / m)
+        passed = p[order] <= thresh
+        k = np.max(np.nonzero(passed)[0]) + 1 if passed.any() else 0
+        reject = np.zeros(m, dtype=bool)
+        reject[order[:k]] = True
+        return reject
+
+    agg = _summarise(combined, group_cols, ["delta_centroid", "delta_cosine"])
+    # Old column names kept so figure code keeps working.
     agg["wedge_significant_centroid"] = (
         (agg["delta_centroid_lo"] > 0) | (agg["delta_centroid_hi"] < 0)
     ).astype(int)
     agg["wedge_significant_cosine"] = (
         (agg["delta_cosine_lo"] > 0) | (agg["delta_cosine_hi"] < 0)
     ).astype(int)
+    agg["sig_fdr_centroid"] = _bh(agg["delta_centroid_p"].values, args.fdr_q).astype(int)
+    agg["sig_fdr_cosine"] = _bh(agg["delta_cosine_p"].values, args.fdr_q).astype(int)
     cis_path = out_dir / "bootstrap_counterfactual_cis.csv"
     agg.to_csv(cis_path, index=False)
     print(f"Wrote {cis_path}")
 
-    # Top-20 significant wedges (sorted by |mean|)
-    sig = agg[agg["wedge_significant_centroid"] == 1].copy()
-    sig["abs_mean"] = sig["delta_centroid_mean"].abs()
+    n_cells = len(agg)
+    n_spread = int(agg["wedge_significant_centroid"].sum())
+    n_fdr = int(agg["sig_fdr_centroid"].sum())
+    print(f"Per-focal delta cells: {n_cells}; spread excludes 0: {n_spread}; "
+          f"BH-FDR q={args.fdr_q}: {n_fdr}")
+
+    # True wedges, per seed then aggregated.
+    wedge_frames = []
+    for seed_val, sdf in combined.groupby("seed"):
+        w = pairwise_wedges(sdf, metric="delta_centroid")
+        w["seed"] = seed_val
+        wedge_frames.append(w)
+    wedges = pd.concat(wedge_frames, ignore_index=True)
+    wkeys = ["toggle_focal_ccode", "partner_ccode", "layer_name", "operation",
+             "focal_a_ccode", "focal_b_ccode"]
+    wagg = _summarise(wedges, wkeys, ["wedge"])
+    # keep one ordering per unordered pair for the FDR family
+    wagg = wagg[wagg["focal_a_ccode"] < wagg["focal_b_ccode"]].reset_index(drop=True)
+    wagg["sig_fdr_wedge"] = _bh(wagg["wedge_p"].values, args.fdr_q).astype(int)
+    wagg_path = out_dir / "ensemble_wedges_centroid.csv"
+    wagg.to_csv(wagg_path, index=False)
+    n_w = len(wagg); n_wf = int(wagg["sig_fdr_wedge"].sum())
+    print(f"Wrote {wagg_path}: {n_w} wedge cells, BH-FDR significant: {n_wf}")
+
+    pd.DataFrame([{
+        "mode": args.mode, "n_members": len(per_seed_sweeps),
+        "n_delta_cells": n_cells, "n_delta_spread_excl0": n_spread,
+        "n_delta_fdr": n_fdr, "n_wedge_cells": n_w, "n_wedge_fdr": n_wf,
+        "fdr_q": args.fdr_q,
+    }]).to_csv(out_dir / "significance_counts.csv", index=False)
+
+    # Top-20 FDR-significant wedges (sorted by |mean|)
+    sig = wagg[wagg["sig_fdr_wedge"] == 1].copy()
+    sig["abs_mean"] = sig["wedge_mean"].abs()
     top = sig.sort_values("abs_mean", ascending=False).head(20)
     top_path = out_dir / "top_significant_wedges.csv"
     top.to_csv(top_path, index=False)
-    print(f"Wrote {top_path} ({len(top)} of {len(agg)} cells significant)")
-
+    print(f"Wrote {top_path}: top {len(top)} of {n_wf} FDR-significant wedge cells "
+          f"({n_w} tested)")
 
 if __name__ == "__main__":
     main()

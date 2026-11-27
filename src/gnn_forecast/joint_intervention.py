@@ -33,7 +33,7 @@ from gnn_forecast.node_features import NodeFeatureSet
 from gnn_forecast.feature_intervention import (
     FeatureInterventionConfig, apply_feature_intervention, centroid_distance,
 )
-from gnn_forecast.edge_intervention import _modify_edges_symmetric
+from gnn_forecast.edge_intervention import toggle_dyad
 
 SEED = 123
 
@@ -145,11 +145,23 @@ def run_joint_intervention(
         nf_feat_only, base_ei, base_ew, snap.layer_mask, base_cd, device,
     )
 
-    # EDGE-ONLY: keep features, perturb edges
-    mod_ei, mod_ew = _modify_edges_symmetric(
-        base_ei, base_ew, config.layer_name, partner_idx,
-        config.operation, config.symmetric_n_edges, dataset.num_nodes, device,
+    if not snap.layer_mask.get(config.layer_name, False):
+        raise ValueError(
+            f"{config.label}: layer {config.layer_name} has no data in "
+            f"{cascade_year}; the encoder would ignore an edge change there."
+        )
+    # EDGE-ONLY: keep features, toggle the named focal-partner dyad
+    # (fix 2026-11-27; previously k partner ties chosen by ccode order).
+    mod_ei, mod_ew, edge_changed = toggle_dyad(
+        base_ei, base_ew, config.layer_name, focal_idx, partner_idx,
+        config.operation, device,
     )
+    if not edge_changed:
+        raise ValueError(
+            f"{config.label}: {config.operation} {config.focal_ccode}-"
+            f"{config.partner_ccode} in {config.layer_name} is a no-op in "
+            f"{cascade_year} (tie state already matches or layer empty)."
+        )
     delta_edge = _focal_delta(
         encoder, dataset, feat_set, focal_idx, cascade_year,
         base_nf, mod_ei, mod_ew, snap.layer_mask, base_cd, device,

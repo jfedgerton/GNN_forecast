@@ -48,17 +48,28 @@ from .training_v2 import infonce_loss
 
 SEED = 123
 
-# Sparse strategic layers we want to use. File names are matched flexibly
-# (looking for any file whose name contains one of these substrings).
-STRATEGIC_LAYER_PATTERNS = {
-    "defensive_alliances": ["alliances_defensive_offensive", "defensive_alliances"],
-    "offensive_alliances": ["alliances_defensive_offensive", "offensive_alliances"],
-    "dca":   ["dca"],
-    "fta":   ["fta"],
-    "pta":   ["pta"],
-    "cu":    ["cu_undirected", "customs_union"],
-    "eia":   ["eia_undirected"],
+# Sparse strategic layers we want to use. Each canonical layer maps to an
+# ordered list of EXACT file names (fix 2026-11-27). The previous version
+# matched substrings and took the first hit, so "defensive_alliances" and
+# "offensive_alliances" both loaded layer_alliances_defensive_offensive_
+# undirected.csv and the model saw one alliance layer twice. Candidates are
+# tried in order; the first that exists is used. The combined ATOP file is
+# deliberately NOT a fallback for either alliance layer.
+STRATEGIC_LAYER_FILES = {
+    "defensive_alliances": ["layer_defensive_alliances.csv"],
+    "offensive_alliances": ["layer_offensive_alliances.csv"],
+    "dca":   ["layer_dca_undirected.csv"],
+    "fta":   ["layer_fta_undirected.csv"],
+    "pta":   ["layer_pta_services_undirected.csv"],
+    "cu":    ["layer_cu_undirected.csv"],
+    "eia":   ["layer_eia_undirected.csv"],
 }
+# Backwards-compatible alias (some callers import the old name).
+STRATEGIC_LAYER_PATTERNS = STRATEGIC_LAYER_FILES
+# Layers loaded when the caller does not ask for a subset. These are the
+# six layers the 2026-05 Roar runs actually used ("eia" had no file).
+DEFAULT_LAYERS = ["defensive_alliances", "offensive_alliances", "dca",
+                  "fta", "pta", "cu"]
 
 
 # ---------------------------------------------------------------
@@ -97,30 +108,58 @@ def _load_sparse_layer(path: Path) -> pd.DataFrame:
 def discover_sparse_layers(
     data_dir: Path,
     requested: Optional[List[str]] = None,
+    strict: bool = True,
+    legacy_alliance_file: bool = False,
 ) -> Dict[str, pd.DataFrame]:
     """Find and load the sparse strategic layer CSVs in data_dir.
 
     `requested` lists the canonical layer names to look for (a subset of
-    STRATEGIC_LAYER_PATTERNS keys). Defaults to all of them.
+    STRATEGIC_LAYER_FILES keys). Defaults to all of them.
+
+    Matching is by exact file name (see STRATEGIC_LAYER_FILES). If
+    `strict` is True, a requested layer with no file raises; otherwise it
+    is skipped with a printed warning. Two canonical layers resolving to
+    the same file raises.
+
+    legacy_alliance_file=True reproduces the PRE-FIX behaviour (both
+    alliance layers read layer_alliances_defensive_offensive_undirected.csv).
+    Use it only to score the May 2026 encoders for a "before" comparison.
     """
+    files_map = {k: list(v) for k, v in STRATEGIC_LAYER_FILES.items()}
+    if legacy_alliance_file:
+        legacy = "layer_alliances_defensive_offensive_undirected.csv"
+        files_map["defensive_alliances"] = [legacy]
+        files_map["offensive_alliances"] = [legacy]
     if requested is None:
-        requested = list(STRATEGIC_LAYER_PATTERNS.keys())
+        requested = list(DEFAULT_LAYERS)
 
     layers: Dict[str, pd.DataFrame] = {}
-    files = list(data_dir.glob("*.csv"))
-    print(f"  Scanning {len(files)} CSV files in {data_dir}")
+    used_files: Dict[str, str] = {}
+    print(f"  Looking for {len(requested)} layers in {data_dir}")
 
     for layer_name in requested:
-        patterns = STRATEGIC_LAYER_PATTERNS[layer_name]
+        if layer_name not in files_map:
+            raise KeyError(f"Unknown layer {layer_name!r}; "
+                           f"known: {sorted(files_map)}")
         match = None
-        for f in files:
-            fname = f.name.lower()
-            if any(p in fname for p in patterns) and "weighted" not in fname:
-                match = f
+        for fname in files_map[layer_name]:
+            candidate = data_dir / fname
+            if candidate.is_file():
+                match = candidate
                 break
         if match is None:
-            print(f"    SKIP {layer_name} (no matching CSV)")
+            msg = (f"{layer_name}: none of {files_map[layer_name]} "
+                   f"found in {data_dir}")
+            if strict:
+                raise FileNotFoundError(msg)
+            print(f"    SKIP {msg}")
             continue
+        if match.name in used_files and not legacy_alliance_file:
+            raise ValueError(
+                f"Layers {used_files[match.name]!r} and {layer_name!r} both "
+                f"resolve to {match.name}; refusing to load a duplicated layer."
+            )
+        used_files[match.name] = layer_name
         df = _load_sparse_layer(match)
         layers[layer_name] = df
         print(f"    {layer_name}: {match.name} -> {len(df):,} positive ties, "
@@ -128,9 +167,40 @@ def discover_sparse_layers(
     return layers
 
 
+def symmetrize_edge_index(
+    src: np.ndarray,
+    tgt: np.ndarray,
+    weights: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return an undirected edge list holding both (i, j) and (j, i).
+
+    Input layers are stored once per dyad (source_ccode < target_ccode in
+    the processed CSVs). The R-GCN aggregates messages along col -> row
+    only, so without mirroring a node hears only from neighbours that
+    happen to sit in the other column. Self-loops are dropped. Duplicate
+    dyads keep the max weight. Output is sorted by (src, tgt) so it is
+    deterministic.
+    """
+    src = np.asarray(src, dtype=np.int64)
+    tgt = np.asarray(tgt, dtype=np.int64)
+    weights = np.asarray(weights, dtype=np.float32)
+    keep = src != tgt
+    src, tgt, weights = src[keep], tgt[keep], weights[keep]
+    lo = np.minimum(src, tgt)
+    hi = np.maximum(src, tgt)
+    dyad = pd.DataFrame({"lo": lo, "hi": hi, "w": weights})
+    dyad = dyad.groupby(["lo", "hi"], as_index=False)["w"].max()
+    s_all = np.concatenate([dyad["lo"].values, dyad["hi"].values])
+    t_all = np.concatenate([dyad["hi"].values, dyad["lo"].values])
+    w_all = np.concatenate([dyad["w"].values, dyad["w"].values]).astype(np.float32)
+    order = np.lexsort((t_all, s_all))
+    return s_all[order], t_all[order], w_all[order]
+
+
 def build_sparse_dataset(
     layer_dfs: Dict[str, pd.DataFrame],
     year_range: Optional[Tuple[int, int]] = None,
+    symmetrize: bool = True,
 ) -> MultiplexTemporalDataset:
     """Build a MultiplexTemporalDataset from sparse layer DataFrames.
 
@@ -163,6 +233,8 @@ def build_sparse_dataset(
     for year in years:
         edge_indices: Dict[str, torch.LongTensor] = {}
         edge_weights: Dict[str, torch.FloatTensor] = {}
+        one_way_ei: Dict[str, torch.LongTensor] = {}
+        one_way_ew: Dict[str, torch.FloatTensor] = {}
         layer_mask: Dict[str, bool] = {}
         for ln in layer_names:
             df = layer_dfs[ln]
@@ -183,13 +255,26 @@ def build_sparse_dataset(
                 edge_weights[ln] = torch.zeros(0)
                 layer_mask[ln] = False
                 continue
-            edge_indices[ln] = torch.tensor(np.stack([src, tgt], axis=0),
+            # Degree features are computed from the ONE-WAY list (one row
+            # per dyad), because compute_degree_features already credits
+            # both endpoints. Computing them after mirroring would double
+            # every degree.
+            one_way_ei[ln] = torch.tensor(np.stack([src, tgt], axis=0),
+                                          dtype=torch.long)
+            one_way_ew[ln] = torch.tensor(weights, dtype=torch.float32)
+            if symmetrize:
+                s2, t2, w2 = symmetrize_edge_index(src, tgt, weights)
+            else:  # pre-fix behaviour, for "before" comparisons only
+                s2, t2, w2 = src, tgt, weights
+            edge_indices[ln] = torch.tensor(np.stack([s2, t2], axis=0),
                                              dtype=torch.long)
-            edge_weights[ln] = torch.tensor(weights, dtype=torch.float32)
+            edge_weights[ln] = torch.tensor(w2, dtype=torch.float32)
             layer_mask[ln] = True
 
         node_features = compute_degree_features(
-            edge_indices, edge_weights, layer_mask, num_nodes, layer_names,
+            {ln: one_way_ei.get(ln, edge_indices[ln]) for ln in layer_names},
+            {ln: one_way_ew.get(ln, edge_weights[ln]) for ln in layer_names},
+            layer_mask, num_nodes, layer_names,
         )
         snapshots[year] = MultiplexSnapshot(
             year=year, num_nodes=num_nodes,
@@ -217,22 +302,37 @@ def stratified_link_auc(
 ) -> float:
     """AUC of inner-product scores at distinguishing positives from
     sampled negatives that are guaranteed to NOT be in the positive set.
-
-    Builds an N×N boolean mask of positive pairs (symmetric), oversamples
-    candidate negatives, then keeps only those whose mask entry is False.
+    Thin wrapper over stratified_link_auc_from_scores (2026-11-27) so
+    that baselines in scripts/08b can be scored on the exact same
+    positive/negative sample.
     """
     if edge_index.numel() == 0:
         return 0.5
-    g = torch.Generator().manual_seed(seed)
+    scores = (emb @ emb.T).detach().cpu()
+    return stratified_link_auc_from_scores(scores, edge_index.cpu(), num_nodes,
+                                           n_neg=n_neg, seed=seed)
 
-    # Build symmetric positive mask
+
+def sample_auc_pairs(
+    edge_index: torch.LongTensor,
+    num_nodes: int,
+    n_neg: int = 1000,
+    seed: int = SEED,
+):
+    """Draw the (positive, negative) pairs used by the stratified AUC.
+
+    Deterministic given (edge_index, num_nodes, n_neg, seed). Returns
+    (pos_src, pos_tgt, neg_src, neg_tgt) or None if the graph is too
+    dense to draw >= 10 negatives. Positives are a random subset of the
+    columns of edge_index (both directions present once edges are
+    mirrored); negatives exclude every positive pair and self-loops.
+    """
+    if edge_index.numel() == 0:
+        return None
+    g = torch.Generator().manual_seed(seed)
     mask = torch.zeros(num_nodes, num_nodes, dtype=torch.bool)
     mask[edge_index[0], edge_index[1]] = True
     mask[edge_index[1], edge_index[0]] = True
-    # exclude self-loops from negatives
-    diag_mask = torch.eye(num_nodes, dtype=torch.bool)
-
-    # Sample candidates with replacement, filter
     over_n = max(n_neg * 8, 5000)
     src_cand = torch.randint(0, num_nodes, (over_n,), generator=g)
     tgt_cand = torch.randint(0, num_nodes, (over_n,), generator=g)
@@ -240,30 +340,40 @@ def stratified_link_auc(
     neg_src = src_cand[keep][:n_neg]
     neg_tgt = tgt_cand[keep][:n_neg]
     if neg_src.numel() < 10:
-        # Graph is essentially complete — AUC is undefined. Return 0.5.
-        return 0.5
-
-    # Score positives and negatives
-    scores = emb @ emb.T
+        return None
     src, tgt = edge_index[0], edge_index[1]
     n_pos = min(len(src), neg_src.numel())
     perm = torch.randperm(len(src), generator=g)[:n_pos]
-    pos_scores = scores[src[perm], tgt[perm]].detach().cpu().numpy()
-    neg_scores = scores[neg_src[:n_pos], neg_tgt[:n_pos]].detach().cpu().numpy()
+    return src[perm], tgt[perm], neg_src[:n_pos], neg_tgt[:n_pos]
 
-    all_s = np.concatenate([pos_scores, neg_scores])
-    all_l = np.concatenate([np.ones(n_pos), np.zeros(n_pos)])
-    # Mann-Whitney AUC: P(score(positive) > score(negative)).
-    # Sort ascending; for each positive at rank i, count negatives ranked
-    # below it (they have lower scores, which is correct ordering).
-    order = np.argsort(all_s)
-    sorted_l = all_l[order]
-    n_p = sorted_l.sum()
-    n_n = len(sorted_l) - n_p
+
+def stratified_link_auc_from_scores(
+    scores: torch.Tensor,
+    edge_index: torch.LongTensor,
+    num_nodes: int,
+    n_neg: int = 1000,
+    seed: int = SEED,
+) -> float:
+    """Stratified-negatives AUC for an arbitrary [N, N] score matrix.
+
+    Ties are handled with average ranks (Mann-Whitney with 0.5 credit
+    for ties). The pre-2026-11-27 implementation broke ties by argsort
+    order, which is harmless for continuous embedding scores but would
+    bias AUC for discrete baseline scores (persistence = 0/1).
+    """
+    from scipy.stats import rankdata
+    pairs = sample_auc_pairs(edge_index, num_nodes, n_neg=n_neg, seed=seed)
+    if pairs is None:
+        return 0.5
+    ps, pt, ns, nt = pairs
+    scores = torch.as_tensor(scores)
+    pos_scores = scores[ps, pt].detach().cpu().numpy().astype(np.float64)
+    neg_scores = scores[ns, nt].detach().cpu().numpy().astype(np.float64)
+    n_p, n_n = len(pos_scores), len(neg_scores)
     if n_p == 0 or n_n == 0:
         return 0.5
-    cum_neg = np.cumsum(1 - sorted_l)
-    return float(np.sum(sorted_l * cum_neg) / (n_p * n_n))
+    ranks = rankdata(np.concatenate([pos_scores, neg_scores]), method="average")
+    return float((ranks[:n_p].sum() - n_p * (n_p + 1) / 2) / (n_p * n_n))
 
 
 def _merge_edge_indices(snapshot: MultiplexSnapshot, device: torch.device) -> torch.LongTensor:

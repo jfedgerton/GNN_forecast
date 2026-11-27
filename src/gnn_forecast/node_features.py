@@ -110,6 +110,20 @@ def load_node_features(
 
     df = df[["ccode", "year"] + feature_columns].copy()
 
+    # Fail loudly on all-missing columns (fix 2026-11-27). lat/lon were
+    # 100% NaN in the May 2026 node_features.csv; they were z-scored to a
+    # constant 0 and silently fed to the encoder as dead inputs.
+    all_nan = [c for c in feature_columns if df[c].isna().all()]
+    if all_nan:
+        raise ValueError(
+            f"Feature columns {all_nan} are 100% missing in {path}. "
+            f"Fix the export (scripts/02b_patch_capital_coords.R for lat/lon) "
+            f"or pass feature_columns explicitly to drop them."
+        )
+    miss = df[feature_columns].isna().mean()
+    print("  Missing share by feature: "
+          + ", ".join(f"{c}={miss[c]:.2f}" for c in feature_columns))
+
     # Per-country forward-fill across years before global imputation
     if fill_with_country_mean:
         df = df.sort_values(["ccode", "year"])

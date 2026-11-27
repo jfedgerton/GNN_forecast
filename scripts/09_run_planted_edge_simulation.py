@@ -2,11 +2,14 @@
 """Planted-edge SBM validation for the R-GCN edge-intervention pipeline.
 
 Runs n_replicates each of {planted, null} on a synthetic 3-block, 3-layer
-multiplex SBM. The "planted" condition adds k=12 extra alliance ties
-between focal A (USA) and a partner from block 2; the "null" condition
-adds none. Recovery test: does the planted partner appear at the top of
-the USA-vs-China wedge ranking when we sweep all (partner, layer, op)
-candidates?
+multiplex SBM. Both conditions hold ONE layer-0 dyad between focal A
+(ccode 2) and a block-2 partner. "planted": that dyad has weight 12
+(default; same total weight as the old 12 duplicate edges). "null": the
+same dyad with weight 1, an ordinary tie. Recovery test (fixed
+2026-11-27): remove each of focal A's ties one at a time and ask where
+the planted dyad ranks by |wedge| (delta_A - delta_B). The old test
+removed the partner's first k edge columns, which were not the planted
+ones.
 
 Mirror of the planted-feature-shock SBM but for edge interventions.
 
@@ -36,7 +39,10 @@ SEED = 123
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n-replicates", type=int, default=10)
-    ap.add_argument("--n-planted-edges", type=int, default=12)
+    ap.add_argument("--n-planted-edges", type=int, default=12,
+                    help="Planted dyad weight if --planted-weight is unset "
+                         "(kept for compatibility; one dyad is planted).")
+    ap.add_argument("--planted-weight", type=float, default=None)
     ap.add_argument("--num-epochs", type=int, default=50)
     ap.add_argument("--symmetric-n-edges", type=int, default=5)
     ap.add_argument("--out-dir", default="outputs/regime_shock_simulation")
@@ -56,6 +62,7 @@ def main() -> None:
         n_planted_edges=args.n_planted_edges,
         num_epochs=args.num_epochs,
         symmetric_n_edges=args.symmetric_n_edges,
+        planted_weight=args.planted_weight,
     )
 
     per_rep_path = out_dir / "edge_recovery_per_replicate.csv"
@@ -73,6 +80,10 @@ def main() -> None:
             "frac_in_top_10_centroid": float(sub["in_top_10_centroid"].mean()),
             "frac_in_top_10_cosine": float(sub["in_top_10_cosine"].mean()),
             "mean_n_candidates": float(sub["n_candidates"].mean()),
+            "frac_in_top_3_centroid": float(sub["in_top_3_centroid"].mean()),
+            "frac_rank_1_centroid": float((sub["rank_centroid"] == 1).mean()),
+            "mean_rank_pct_centroid": float(sub["rank_pct_centroid"].mean()),
+            "median_rank_by_delta_a": float(sub["rank_by_delta_a"].median()),
         })
     summary_df = pd.DataFrame(summary_rows)
     summary_path = out_dir / "edge_recovery_summary.csv"
@@ -88,12 +99,17 @@ def main() -> None:
     print(f"  planted median rank: {planted['median_rank_centroid']:.0f} of "
           f"{planted['mean_n_candidates']:.0f}")
     print(f"  null median rank:    {null['median_rank_centroid']:.0f}")
-    if planted["frac_in_top_10_centroid"] >= 0.7 \
-       and null["frac_in_top_10_centroid"] <= 0.2:
-        print("  PASS — edge-intervention machinery recovers planted ties.")
+    # Fix 2026-11-27: candidates are now only focal A's own ties (~20-25
+    # in the default SBM), so top-10 is too loose. Gate on top-3 for the
+    # planted run and on the null's mean rank percentile being near 0.5
+    # (an ordinary tie should rank roughly uniformly).
+    print(f"  planted top-3 rate:  {planted['frac_in_top_3_centroid']*100:.0f}%")
+    print(f"  null mean rank pct:  {null['mean_rank_pct_centroid']:.2f}")
+    if planted["frac_in_top_3_centroid"] >= 0.7 \
+       and 0.3 <= null["mean_rank_pct_centroid"] <= 0.7:
+        print("  PASS: dyad-toggle sweep recovers the planted tie.")
     else:
-        print("  WEAK — investigate before claiming validation.")
-
+        print("  WEAK: investigate before claiming validation.")
 
 if __name__ == "__main__":
     main()

@@ -68,21 +68,24 @@ panel <- tryCatch(
   }
 )
 
-# Attach capital coordinates (one-time, time-invariant)
 panel <- tryCatch(
   add_cow_majors(panel),
   error = function(e) panel
 )
 
-cap_coords <- tryCatch(
-  cow_states %>%
-    select(ccode, capname, capcity_lat = caplat, capcity_lon = caplong) %>%
-    distinct(ccode, .keep_all = TRUE),
-  error = function(e) tibble(ccode = integer(), capcity_lat = numeric(),
-                              capcity_lon = numeric())
-)
-if (nrow(cap_coords) > 0) {
-  panel <- panel %>% left_join(cap_coords, by = "ccode")
+# Attach capital coordinates (fix 2026-11-27).
+# The previous version read `cow_states$caplat/caplong`, which do not
+# exist, and the tryCatch swallowed the error, so lat/lon were 100% NA in
+# node_features.csv. Coordinates now come from get_capital_coords() in
+# scripts/R/capital_coords.R, which stops loudly if it cannot find them.
+source(file.path("scripts", "R", "capital_coords.R"))
+cap_coords <- get_capital_coords(start_year, end_year)
+panel <- panel %>% left_join(cap_coords, by = c("ccode", "year"))
+n_missing_coord <- sum(is.na(panel$capcity_lat))
+cat(sprintf("  capital coords missing for %d of %d state-years\n",
+            n_missing_coord, nrow(panel)))
+if (n_missing_coord > 0.05 * nrow(panel)) {
+  stop("More than 5% of state-years lack capital coordinates; inspect get_capital_coords().")
 }
 
 # Build the standardized output column set

@@ -18,10 +18,10 @@ Design principles:
     This makes pairwise wedge computation a pure DataFrame operation
     downstream and avoids the wide-format combinatorial explosion you
     get when adding focals.
-  - Symmetric perturbations only (default k=5). The legacy "remove ALL /
-    add up to 50" mode lives in the old isolation_analysis.py; for the
-    paper's headline results we use k=5 add and k=5 remove so deltas
-    are directly comparable.
+  - Headline perturbation (2026-11-27 fix): toggle ONE named
+    focal-partner dyad in one layer, both directions. The k-edge
+    partner perturbation is kept only as a robustness mode, with random
+    (seeded) targets instead of lowest-ccode targets.
   - Frozen encoder. Same weights for baseline and counterfactual passes.
   - No temporal head. Operates on year-of-perturbation embeddings only.
     Once we train the GRU on R-GCN embeddings, a sister function will
@@ -106,6 +106,120 @@ def _embeddedness_for_focals(
 # ---------------------------------------------------------------
 # Edge perturbation primitives
 # ---------------------------------------------------------------
+#
+# Fix 2026-11-27. Edge lists are now stored in BOTH directions (see
+# diagnostic_v3.symmetrize_edge_index), so every primitive here works at
+# the level of the undirected dyad {i, j} and always adds or removes both
+# directed rows together.
+#
+# Headline estimand ("dyad" mode): toggle ONE named tie, focal-partner,
+# in one layer. If the tie exists it is removed, otherwise it is added.
+# The previous code instead added/removed k ties around the partner,
+# choosing targets by node index (i.e. by ccode order), so "USA-Japan
+# defensive remove" never touched the USA-Japan tie.
+#
+# Robustness ("partner_k" mode): add or remove k of the partner's ties,
+# with targets drawn at random from a seeded generator (seed 123).
+
+
+def dyad_mask(ei: torch.LongTensor, i: int, j: int) -> torch.BoolTensor:
+    """Boolean mask over the columns of ei that encode the dyad {i, j}."""
+    if ei.numel() == 0:
+        return torch.zeros(0, dtype=torch.bool, device=ei.device)
+    return ((ei[0] == i) & (ei[1] == j)) | ((ei[0] == j) & (ei[1] == i))
+
+
+def dyad_exists(ei: torch.LongTensor, i: int, j: int) -> bool:
+    return bool(dyad_mask(ei, i, j).any().item()) if ei.numel() > 0 else False
+
+
+def neighbours(ei: torch.LongTensor, i: int) -> List[int]:
+    """Sorted unique neighbours of node i (either column)."""
+    if ei.numel() == 0:
+        return []
+    a = ei[1, ei[0] == i].cpu().tolist()
+    b = ei[0, ei[1] == i].cpu().tolist()
+    return sorted((set(a) | set(b)) - {i})
+
+
+def unique_dyad_degree(ei: torch.LongTensor, num_nodes: int) -> np.ndarray:
+    """Degree per node counting each undirected dyad once, whether ei is
+    one-way or mirrored."""
+    deg = np.zeros(num_nodes, dtype=np.int64)
+    if ei.numel() == 0:
+        return deg
+    a = ei[0].cpu().numpy()
+    b = ei[1].cpu().numpy()
+    keep = a != b
+    lo = np.minimum(a[keep], b[keep])
+    hi = np.maximum(a[keep], b[keep])
+    pairs = np.unique(np.stack([lo, hi], axis=1), axis=0)
+    np.add.at(deg, pairs[:, 0], 1)
+    np.add.at(deg, pairs[:, 1], 1)
+    return deg
+
+
+def _clone_layers(edge_indices, edge_weights, device):
+    mod_ei = {ln: edge_indices[ln].clone().to(device) for ln in edge_indices}
+    mod_ew = {ln: edge_weights[ln].clone().to(device) for ln in edge_weights}
+    return mod_ei, mod_ew
+
+
+def _drop_dyads(ei, ew, pairs: List[Tuple[int, int]], device):
+    keep = torch.ones(ei.size(1), dtype=torch.bool, device=device)
+    for (i, j) in pairs:
+        keep &= ~dyad_mask(ei, i, j)
+    return ei[:, keep], ew[keep]
+
+
+def _append_dyads(ei, ew, pairs: List[Tuple[int, int]], device, weight: float = 1.0):
+    if not pairs:
+        return ei, ew
+    src = [i for i, j in pairs] + [j for i, j in pairs]
+    tgt = [j for i, j in pairs] + [i for i, j in pairs]
+    new_e = torch.tensor([src, tgt], dtype=torch.long, device=device)
+    new_w = torch.full((len(src),), float(weight), device=device)
+    if ei.numel() > 0:
+        return torch.cat([ei, new_e], dim=1), torch.cat([ew, new_w])
+    return new_e, new_w
+
+
+def toggle_dyad(
+    edge_indices: Dict[str, torch.LongTensor],
+    edge_weights: Dict[str, torch.FloatTensor],
+    layer_name: str,
+    i: int,
+    j: int,
+    operation: str,
+    device: torch.device,
+) -> Tuple[Dict[str, torch.LongTensor], Dict[str, torch.FloatTensor], bool]:
+    """Clone all layers; in `layer_name` add or remove the single dyad {i, j}
+    in both directions.
+
+    operation: "add", "remove", or "toggle" (remove if present, else add).
+    Returns (mod_ei, mod_ew, changed). `changed` is False when the request
+    is a no-op (adding a tie that exists, removing one that does not, or
+    i == j); callers should skip or flag those rows.
+    """
+    mod_ei, mod_ew = _clone_layers(edge_indices, edge_weights, device)
+    if layer_name not in mod_ei or i == j:
+        return mod_ei, mod_ew, False
+    ei_l, ew_l = mod_ei[layer_name], mod_ew[layer_name]
+    present = dyad_exists(ei_l, i, j)
+    if operation == "toggle":
+        operation = "remove" if present else "add"
+    if operation == "remove":
+        if not present:
+            return mod_ei, mod_ew, False
+        mod_ei[layer_name], mod_ew[layer_name] = _drop_dyads(ei_l, ew_l, [(i, j)], device)
+        return mod_ei, mod_ew, True
+    if operation == "add":
+        if present:
+            return mod_ei, mod_ew, False
+        mod_ei[layer_name], mod_ew[layer_name] = _append_dyads(ei_l, ew_l, [(i, j)], device)
+        return mod_ei, mod_ew, True
+    raise ValueError(f"operation must be add/remove/toggle, got {operation!r}")
+
 
 def _modify_edges_symmetric(
     edge_indices: Dict[str, torch.LongTensor],
@@ -116,59 +230,65 @@ def _modify_edges_symmetric(
     k: int,
     num_nodes: int,
     device: torch.device,
+    rng: Optional[np.random.Generator] = None,
+    exclude: Optional[List[int]] = None,
 ) -> Tuple[Dict[str, torch.LongTensor], Dict[str, torch.FloatTensor]]:
-    """Clone all layers and apply a symmetric add/remove of k edges
-    involving partner_idx in the named layer.
+    """ROBUSTNESS primitive: add or remove k of partner_idx's dyads in
+    `layer_name`, both directions, with RANDOM targets.
 
-    add: connect partner to k currently-unconnected nodes (deterministic).
-    remove: drop the first k edges that touch partner.
+    add: link partner to k nodes drawn without replacement from the nodes
+         it is not already tied to (excluding itself and `exclude`).
+    remove: drop k dyads drawn without replacement from partner's ties.
+
+    rng defaults to np.random.default_rng(SEED). Signature is kept
+    compatible with the pre-fix version; the old version picked the
+    lowest-index targets, which is what this replaces.
     """
-    mod_ei = {ln: edge_indices[ln].clone().to(device) for ln in edge_indices}
-    mod_ew = {ln: edge_weights[ln].clone().to(device) for ln in edge_weights}
-
-    if layer_name not in mod_ei:
+    if rng is None:
+        rng = np.random.default_rng(SEED)
+    mod_ei, mod_ew = _clone_layers(edge_indices, edge_weights, device)
+    if layer_name not in mod_ei or k <= 0:
         return mod_ei, mod_ew
+    ei_l, ew_l = mod_ei[layer_name], mod_ew[layer_name]
+    nbrs = neighbours(ei_l, partner_idx)
+    excl = set(exclude or [])
 
-    ei_l = mod_ei[layer_name]
-    ew_l = mod_ew[layer_name]
-
-    if operation == "remove" and ei_l.numel() > 0:
-        partner_mask = (ei_l[0] == partner_idx) | (ei_l[1] == partner_idx)
-        partner_edge_idx = partner_mask.nonzero(as_tuple=False).flatten()
-        to_remove = partner_edge_idx[:k]
-        keep_mask = torch.ones(ei_l.size(1), dtype=torch.bool, device=device)
-        keep_mask[to_remove] = False
-        mod_ei[layer_name] = ei_l[:, keep_mask]
-        mod_ew[layer_name] = ew_l[keep_mask]
+    if operation == "remove":
+        if not nbrs:
+            return mod_ei, mod_ew
+        pick = rng.choice(np.array(nbrs), size=min(k, len(nbrs)), replace=False)
+        pairs = [(partner_idx, int(t)) for t in pick]
+        mod_ei[layer_name], mod_ew[layer_name] = _drop_dyads(ei_l, ew_l, pairs, device)
     elif operation == "add":
-        existing = set()
-        if ei_l.numel() > 0:
-            src_mask = ei_l[0] == partner_idx
-            existing.update(ei_l[1, src_mask].cpu().tolist())
-            tgt_mask = ei_l[1] == partner_idx
-            existing.update(ei_l[0, tgt_mask].cpu().tolist())
-        unconnected = [
-            n for n in range(num_nodes)
-            if n != partner_idx and n not in existing
-        ]
-        new_targets = unconnected[:k]
-        if new_targets:
-            src = [partner_idx] * len(new_targets) + new_targets
-            tgt = new_targets + [partner_idx] * len(new_targets)
-            new_e = torch.tensor([src, tgt], dtype=torch.long, device=device)
-            new_w = torch.ones(len(src), device=device)
-            if ei_l.numel() > 0:
-                mod_ei[layer_name] = torch.cat([ei_l, new_e], dim=1)
-                mod_ew[layer_name] = torch.cat([ew_l, new_w])
-            else:
-                mod_ei[layer_name] = new_e
-                mod_ew[layer_name] = new_w
+        nbr_set = set(nbrs)
+        pool = [n for n in range(num_nodes)
+                if n != partner_idx and n not in nbr_set and n not in excl]
+        if not pool:
+            return mod_ei, mod_ew
+        pick = rng.choice(np.array(pool), size=min(k, len(pool)), replace=False)
+        pairs = [(partner_idx, int(t)) for t in pick]
+        mod_ei[layer_name], mod_ew[layer_name] = _append_dyads(ei_l, ew_l, pairs, device)
+    else:
+        raise ValueError(f"operation must be add/remove, got {operation!r}")
     return mod_ei, mod_ew
 
 
 # ---------------------------------------------------------------
 # Multi-focal edge sweep
 # ---------------------------------------------------------------
+
+def _metric_row(base_m, cf_m):
+    return {
+        "delta_centroid": cf_m["centroid_distance"] - base_m["centroid_distance"],
+        "delta_cosine":   cf_m["mean_cosine"]        - base_m["mean_cosine"],
+        "delta_mp_dist":  cf_m["major_power_distance"] - base_m["major_power_distance"],
+        "delta_knn":      cf_m["knn_density"]         - base_m["knn_density"],
+        "baseline_centroid": base_m["centroid_distance"],
+        "cf_centroid":       cf_m["centroid_distance"],
+        "baseline_cosine":   base_m["mean_cosine"],
+        "cf_cosine":         cf_m["mean_cosine"],
+    }
+
 
 def multi_focal_edge_sweep(
     encoder: HeterogeneousEncoder,
@@ -182,23 +302,38 @@ def multi_focal_edge_sweep(
     symmetric_n_edges: int = 5,
     device: Optional[torch.device] = None,
     progress_every: int = 200,
+    mode: str = "dyad",
+    seed: int = SEED,
+    toggle_focal_ccodes: Optional[List[int]] = None,
 ) -> pd.DataFrame:
     """Sweep edge perturbations and report per-focal deltas.
 
-    Returns a long-form DataFrame with one row per
-    (partner_ccode, layer_name, operation, focal_ccode):
+    mode="dyad" (headline, default): one perturbation per
+        (toggle_focal, partner, layer). The single toggle_focal-partner
+        tie is removed if present and added if absent; `operation`
+        records which. Every focal's embeddedness is recorded under that
+        same perturbation, so a wedge (delta_a - delta_b) compares two
+        focals under an identical graph change.
+    mode="partner_k" (robustness): one perturbation per
+        (partner, layer, operation): k of the partner's ties are added or
+        removed with random targets (seeded). toggle_focal_ccode = -1.
 
-        partner_ccode | layer_name | operation | focal_ccode | focal_idx |
-        delta_centroid | delta_cosine | delta_mp_dist | delta_knn |
-        baseline_centroid | cf_centroid | (and same for the other 3 metrics)
+    Returns long-form rows keyed by (toggle_focal_ccode, partner_ccode,
+    layer_name, operation, focal_ccode) with delta_* and baseline/cf
+    columns. `n_dyads_changed` is 1 in dyad mode.
 
-    Pairwise wedges are computed downstream by `pairwise_wedges()`.
+    toggle_focal_ccodes (dyad mode only): restrict which focals' ties are
+    toggled (default: all focal_ccodes). Deltas are still recorded for
+    every focal in focal_ccodes.
     """
+    if mode not in ("dyad", "partner_k"):
+        raise ValueError(f"mode must be 'dyad' or 'partner_k', got {mode!r}")
     if device is None:
         device = next(encoder.parameters()).device
     encoder.eval()
-    torch.manual_seed(SEED)
-    np.random.seed(SEED)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
 
     if focal_year is None:
         focal_year = dataset.years[-1]
@@ -227,55 +362,75 @@ def multi_focal_edge_sweep(
     base_ei = {k: v.to(device) for k, v in snap.edge_indices.items()}
     base_ew = {k: v.to(device) for k, v in snap.edge_weights.items()}
 
-    # Baseline embedding + per-focal metrics (one forward pass)
     with torch.no_grad():
         base_emb = encoder(nf, base_ei, base_ew, snap.layer_mask)
     baseline_metrics = _embeddedness_for_focals(
         base_emb, focal_indices, major_power_indices,
     )
 
+    # Build the perturbation list up front so progress counts are exact.
+    jobs = []  # (toggle_focal_ccode, partner_ccode, layer_name, op)
+    active_layers = [ln for ln in layer_names if snap.layer_mask.get(ln, False)]
+    if mode == "dyad":
+        tf_list = focal_ccodes if toggle_focal_ccodes is None else toggle_focal_ccodes
+        for tf_cc in tf_list:
+            if tf_cc not in ccode_to_idx:
+                raise ValueError(f"toggle_focal_ccode {tf_cc} not in dataset")
+            tf_idx = ccode_to_idx[tf_cc]
+            for partner_ccode in partner_ccodes:
+                if partner_ccode == tf_cc:
+                    continue
+                p_idx = ccode_to_idx[partner_ccode]
+                for ln in active_layers:
+                    op = "remove" if dyad_exists(base_ei[ln], tf_idx, p_idx) else "add"
+                    if op in operations:
+                        jobs.append((tf_cc, partner_ccode, ln, op))
+    else:
+        for partner_ccode in partner_ccodes:
+            for ln in active_layers:
+                for op in operations:
+                    jobs.append((-1, partner_ccode, ln, op))
+
     rows: List[Dict] = []
-    total = len(partner_ccodes) * len(layer_names) * len(operations)
-    done = 0
-    print(f"[multi-focal] sweeping {total} perturbations over "
+    print(f"[multi-focal:{mode}] {len(jobs)} perturbations over "
           f"{len(focal_ccodes)} focals at year {focal_year}")
 
-    for partner_ccode in partner_ccodes:
-        partner_idx = ccode_to_idx[partner_ccode]
-        for layer_name in layer_names:
-            if not snap.layer_mask.get(layer_name, False):
-                continue
-            for op in operations:
-                mod_ei, mod_ew = _modify_edges_symmetric(
-                    base_ei, base_ew, layer_name, partner_idx, op,
-                    symmetric_n_edges, dataset.num_nodes, device,
-                )
-                with torch.no_grad():
-                    cf_emb = encoder(nf, mod_ei, mod_ew, snap.layer_mask)
-                cf_metrics = _embeddedness_for_focals(
-                    cf_emb, focal_indices, major_power_indices,
-                )
-                for focal_ccode, focal_idx in zip(focal_ccodes, focal_indices):
-                    base_m = baseline_metrics[focal_idx]
-                    cf_m = cf_metrics[focal_idx]
-                    rows.append({
-                        "partner_ccode": partner_ccode,
-                        "layer_name": layer_name,
-                        "operation": op,
-                        "focal_ccode": focal_ccode,
-                        "focal_idx": focal_idx,
-                        "delta_centroid": cf_m["centroid_distance"] - base_m["centroid_distance"],
-                        "delta_cosine":   cf_m["mean_cosine"]        - base_m["mean_cosine"],
-                        "delta_mp_dist":  cf_m["major_power_distance"] - base_m["major_power_distance"],
-                        "delta_knn":      cf_m["knn_density"]         - base_m["knn_density"],
-                        "baseline_centroid": base_m["centroid_distance"],
-                        "cf_centroid":       cf_m["centroid_distance"],
-                        "baseline_cosine":   base_m["mean_cosine"],
-                        "cf_cosine":         cf_m["mean_cosine"],
-                    })
-                done += 1
-                if done % progress_every == 0:
-                    print(f"  ... {done}/{total}")
+    for done, (tf_cc, partner_ccode, ln, op) in enumerate(jobs, start=1):
+        p_idx = ccode_to_idx[partner_ccode]
+        if mode == "dyad":
+            mod_ei, mod_ew, changed = toggle_dyad(
+                base_ei, base_ew, ln, ccode_to_idx[tf_cc], p_idx, op, device,
+            )
+            n_changed = int(changed)
+        else:
+            mod_ei, mod_ew = _modify_edges_symmetric(
+                base_ei, base_ew, ln, p_idx, op, symmetric_n_edges,
+                dataset.num_nodes, device, rng=rng,
+            )
+            n_changed = abs(
+                int(unique_dyad_degree(mod_ei[ln], dataset.num_nodes)[p_idx])
+                - int(unique_dyad_degree(base_ei[ln], dataset.num_nodes)[p_idx])
+            )
+        with torch.no_grad():
+            cf_emb = encoder(nf, mod_ei, mod_ew, snap.layer_mask)
+        cf_metrics = _embeddedness_for_focals(
+            cf_emb, focal_indices, major_power_indices,
+        )
+        for focal_ccode, focal_idx in zip(focal_ccodes, focal_indices):
+            row = {
+                "mode": mode,
+                "toggle_focal_ccode": tf_cc,
+                "partner_ccode": partner_ccode,
+                "layer_name": ln,
+                "operation": op,
+                "n_dyads_changed": n_changed,
+                "focal_ccode": focal_ccode,
+                "focal_idx": focal_idx,
+            }
+            row.update(_metric_row(baseline_metrics[focal_idx], cf_metrics[focal_idx]))
+            rows.append(row)
+        if done % progress_every == 0:
+            print(f"  ... {done}/{len(jobs)}")
 
     return pd.DataFrame(rows)
 
@@ -299,16 +454,24 @@ def pairwise_wedges(
     """
     focal_ccodes = sorted(long_df["focal_ccode"].unique().tolist())
     out_rows: List[Dict] = []
+    # toggle_focal_ccode identifies the perturbation in dyad mode
+    # (fix 2026-11-27); old sweep files lack it, so treat it as -1.
+    if "toggle_focal_ccode" not in long_df.columns:
+        long_df = long_df.assign(toggle_focal_ccode=-1)
 
-    for (partner, layer, op), grp in long_df.groupby(
-        ["partner_ccode", "layer_name", "operation"]
+    for (tf, partner, layer, op), grp in long_df.groupby(
+        ["toggle_focal_ccode", "partner_ccode", "layer_name", "operation"]
     ):
+        if grp["focal_ccode"].duplicated().any():
+            raise ValueError("duplicate focal rows within one perturbation; "
+                             "pass one seed at a time to pairwise_wedges")
         deltas = dict(zip(grp["focal_ccode"], grp[metric]))
         for a in focal_ccodes:
             for b in focal_ccodes:
                 if a == b:
                     continue
                 out_rows.append({
+                    "toggle_focal_ccode": tf,
                     "partner_ccode": partner,
                     "layer_name":    layer,
                     "operation":     op,

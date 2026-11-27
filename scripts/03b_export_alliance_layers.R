@@ -83,7 +83,12 @@ if (file.exists(combined_path)) {
     stop("def U off differs from the combined alliance file by more than 1%; ",
          "peacesciencer/ATOP version may differ from April's. Inspect before use.")
   }
-  if (n_def == nrow(comb)) stop("Defensive layer equals the combined file; bug not fixed.")
+  # def == combined is only a bug if offense has ties that defense lacks
+  off_only <- nrow(anti_join(pos(dy_off), pos(dy_def), by = c("year", "source_ccode", "target_ccode")))
+  if (n_def == nrow(comb) && off_only > 0) {
+    stop("Defensive layer equals the combined file although ", off_only,
+         " offensive ties are not defensive; bug not fixed.")
+  }
 }
 
 write_csv(dy_def, file.path(out_dir, "layer_defensive_alliances.csv"))

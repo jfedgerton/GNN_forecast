@@ -460,7 +460,8 @@ def generate_sbm_with_planted_edge(
 
     Every weight is 1, as in the empirical layers. In the planted layer
     (layer 0), every year:
-      * A = node 0 (block 0), B = node 1 (block 1); cluster C = block 2.
+      * A = node 0 (block 0), B = first block-1 node; cluster C = block 2.
+        A and B are never tied directly (A-B dropped in every layer).
       * Within-block-2 ties are dropped, then P (first block-2 node) and
         Q (second) are tied to every other block-2 node: C is a star
         around P and Q with low-degree leaves.
@@ -470,6 +471,8 @@ def generate_sbm_with_planted_edge(
       * null:    A (and B) are additionally tied to `n_redundant` other
         C nodes, each also made a hub of C, so A-P is one of several
         routes into C (2-hop reach loss of A-P = 0) and should be ordinary.
+    In every other layer, all ties between C and blocks 0/1 and S's ties to
+    the rest of C are cut, so A-P is A's only MULTIPLEX route into C.
     In the control layer (layer 1), S (third block-2 node) is tied to both
     A and B: toggling A-S and B-S should give wedges of opposite sign and
     similar size (a symmetry check, reported but not gated).
@@ -482,7 +485,8 @@ def generate_sbm_with_planted_edge(
         num_features=num_features, seed=seed,
     )
     rng = np.random.default_rng(seed + 10_000)
-    A, B = 0, 1
+    A = 0
+    B = min(i for i in range(num_nodes) if rep.block_assignment[i] == 1)  # first block-1 node
     block2 = [i for i in range(num_nodes) if rep.block_assignment[i] == (num_blocks - 1)]
     P, Q, S = int(block2[0]), int(block2[1]), int(block2[2])
     C = [c for c in block2 if c not in (P, Q, S)]
@@ -492,6 +496,7 @@ def generate_sbm_with_planted_edge(
     new_idx_to_ccode = {i: 1000 + i for i in range(num_nodes)}
     new_idx_to_ccode[A] = 2
     new_idx_to_ccode[B] = 710
+    assert rep.block_assignment[A] == 0 and rep.block_assignment[B] == 1
     new_ccode_to_idx = {cc: idx for idx, cc in new_idx_to_ccode.items()}
     layer_names = rep.dataset.layer_names
     planted_layer, control_layer = layer_names[0], layer_names[1 % len(layer_names)]
@@ -521,7 +526,8 @@ def generate_sbm_with_planted_edge(
         # the planted layer C is reachable ONLY through P (for A) and Q (B).
         others = [i for i in range(num_nodes) if i not in block2]
         drop = ([(o, c) for o in others for c in block2]
-                + [(c1, c2) for i, c1 in enumerate(block2) for c2 in block2[i + 1:]])
+                + [(c1, c2) for i, c1 in enumerate(block2) for c2 in block2[i + 1:]]
+                + [(A, B)])
         add = [(P, c) for c in block2] + [(Q, c) for c in block2] + [(A, P), (B, Q)]
         if null_scenario:
             # Redundant routes: each redundant partner is itself a hub of C,
@@ -531,9 +537,18 @@ def generate_sbm_with_planted_edge(
             add += [(A, h) for h in redundant_a] + [(B, h) for h in redundant_b]
         ei, ew = _rebuild(snap.edge_indices[planted_layer], snap.edge_weights[planted_layer], drop, add)
         snap.edge_indices[planted_layer], snap.edge_weights[planted_layer] = ei, ew
-        ei, ew = _rebuild(snap.edge_indices[control_layer], snap.edge_weights[control_layer],
-                          [], [(A, S), (B, S)])
-        snap.edge_indices[control_layer], snap.edge_weights[control_layer] = ei, ew
+        # Multiplex bridge (re-audit 2026-11-27): in EVERY other layer, cut
+        # all ties between C and blocks 0/1, and cut S's ties to the rest of
+        # C, so A's only multiplex route into C is A-P. Otherwise A reached
+        # 19-20 of 20 C nodes in the union graph after removing A-P.
+        drop_other = ([(o, c) for o in others for c in block2]
+                      + [(S, c) for c in block2 if c != S] + [(A, B)])
+        for ln in layer_names:
+            if ln == planted_layer:
+                continue
+            add_l = [(A, S), (B, S)] if ln == control_layer else []
+            ei, ew = _rebuild(snap.edge_indices[ln], snap.edge_weights[ln], drop_other, add_l)
+            snap.edge_indices[ln], snap.edge_weights[ln] = ei, ew
 
     dataset = MultiplexTemporalDataset(
         years=rep.dataset.years, num_nodes=num_nodes, layer_names=layer_names,
@@ -546,7 +561,7 @@ def generate_sbm_with_planted_edge(
     )
     return SBMPlantedEdge(
         dataset=dataset, feat_set=rep.feat_set,
-        focal_a_idx=A, focal_b_idx=B, focal_a_ccode=2, focal_b_ccode=710,
+        focal_a_idx=A, focal_b_idx=int(B), focal_a_ccode=2, focal_b_ccode=710,
         partner_idx=P, partner_ccode=new_idx_to_ccode[P],
         mirror_idx=Q, mirror_ccode=new_idx_to_ccode[Q],
         shared_idx=S, shared_ccode=new_idx_to_ccode[S],
@@ -601,18 +616,19 @@ def reach_ground_truth(
     ties: List[Tuple[str, int]],
 ) -> Dict[Tuple[str, int], float]:
     """Structural importance: number of nodes that drop out of `focal`'s
-    2-hop neighbourhood in that layer when the tie is removed. This is
-    the 'unique access' notion the bridge plant is built to satisfy (G0).
-    The L1 receptive-field score above is reported alongside it; it is
-    dominated by degree (sparse-layer ties score highest) and so ranks a
-    bridge to a hub low.
+    2-hop neighbourhood in the UNION (multiplex) graph when the tie is
+    removed from its layer. A tie duplicated in another layer loses
+    nothing. This is the 'unique access' notion the bridge plant is built
+    to satisfy (G0). The L1 receptive-field score is reported alongside it;
+    it is dominated by degree and so ranks a bridge to a hub low.
     """
-    def _two_hop(ei):
+    def _two_hop(eis):
         nb = {}
-        for a, b in zip(ei[0].tolist(), ei[1].tolist()):
-            if a != b:
-                nb.setdefault(a, set()).add(b)
-                nb.setdefault(b, set()).add(a)
+        for ei in eis:
+            for a, b in zip(ei[0].tolist(), ei[1].tolist()):
+                if a != b:
+                    nb.setdefault(a, set()).add(b)
+                    nb.setdefault(b, set()).add(a)
         one = nb.get(focal, set())
         two = set(one)
         for j in one:
@@ -620,11 +636,15 @@ def reach_ground_truth(
         two.discard(focal)
         return two
 
+    avail = {ln: ei for ln, ei in snap.edge_indices.items() if snap.layer_mask.get(ln, False)}
+    base = len(_two_hop(avail.values()))
     out = {}
     for ln, j in ties:
-        ei = snap.edge_indices[ln]
+        ei = avail[ln]
         keep = ~(((ei[0] == focal) & (ei[1] == j)) | ((ei[0] == j) & (ei[1] == focal)))
-        out[(ln, j)] = float(len(_two_hop(ei)) - len(_two_hop(ei[:, keep])))
+        mod = dict(avail)
+        mod[ln] = ei[:, keep]
+        out[(ln, j)] = float(base - len(_two_hop(mod.values())))
     return out
 
 
@@ -638,6 +658,7 @@ class PlantedEdgeRecoveryResult:
     rank_wedge: int               # rank of A-P by |wedge A-B| on centroid
     rank_cosine: int              # rank of A-P by |delta mean_cosine_A|
     rank_gt: int                  # rank of A-P by 2-hop reach loss (G0 design check)
+    reach_loss_ap: float          # nodes lost from A's union 2-hop set when A-P removed
     rank_gt_rf: int               # rank of A-P by L1 receptive-field change
     spearman_move_gt: float       # Spearman(||dz_A||, reach loss) over A's ties
     spearman_move_gt_rf: float    # Spearman(||dz_A||, L1 receptive-field change)
@@ -719,6 +740,7 @@ def run_planted_edge_replicate(
         rank_wedge=_rank(w_a, "wedge", rep.partner_ccode, rep.planted_layer),
         rank_cosine=_rank(own_a, "delta_cosine", rep.partner_ccode, rep.planted_layer),
         rank_gt=_rank(own_a, "gt", rep.partner_ccode, rep.planted_layer),
+        reach_loss_ap=float(gt[(rep.planted_layer, rep.partner_idx)]),
         rank_gt_rf=_rank(own_a, "gt_rf", rep.partner_ccode, rep.planted_layer),
         spearman_move_gt=rho,
         spearman_move_gt_rf=rho_rf,

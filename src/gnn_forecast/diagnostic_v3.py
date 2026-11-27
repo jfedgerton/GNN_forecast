@@ -502,22 +502,27 @@ def split_holdout_dyads(
     k = max(1, int(round(frac * n)))
     held = all_d[:, torch.randperm(n, generator=g)[:k]]
     held_set = set(zip(held[0].tolist(), held[1].tolist()))
+    return remove_dyads(snapshot, held_set), held
+
+
+def remove_dyads(snapshot: MultiplexSnapshot, dyad_set: set) -> MultiplexSnapshot:
+    """Copy of `snapshot` with every (lo, hi) dyad in `dyad_set` removed from
+    every layer (both directions)."""
     new_ei, new_ew = {}, {}
     for ln, ei in snapshot.edge_indices.items():
         ew = snapshot.edge_weights[ln]
-        if ei.numel() == 0:
+        if ei.numel() == 0 or not dyad_set:
             new_ei[ln], new_ew[ln] = ei, ew
             continue
         lo = torch.minimum(ei[0], ei[1]).tolist()
         hi = torch.maximum(ei[0], ei[1]).tolist()
-        keep = torch.tensor([(a, b) not in held_set for a, b in zip(lo, hi)], dtype=torch.bool)
+        keep = torch.tensor([(a, b) not in dyad_set for a, b in zip(lo, hi)], dtype=torch.bool)
         new_ei[ln], new_ew[ln] = ei[:, keep], ew[keep]
-    train_snap = MultiplexSnapshot(
+    return MultiplexSnapshot(
         year=snapshot.year, num_nodes=snapshot.num_nodes,
         edge_indices=new_ei, edge_weights=new_ew,
         layer_mask=dict(snapshot.layer_mask), node_features=snapshot.node_features,
     )
-    return train_snap, held
 
 
 # ---------------------------------------------------------------
@@ -561,8 +566,8 @@ def train_encoder_heldout(
     """Shared R-GCN + InfoNCE training loop with HELD-OUT checkpoint selection.
 
     The selection year is the last distinct year of `train_years`. A random
-    `holdout_frac` of its unique dyads is removed from that year's graph for
-    training and evaluation and scored as AUC positives against member-only
+    `holdout_frac` of its unique dyads is removed from EVERY training year's
+    graph (message passing and InfoNCE positives) and scored as AUC positives against member-only
     negatives (2026-11-27 fix; previously selection used in-sample edges).
 
     `train_years` may contain repeats (year-bootstrap ensembles in script
@@ -594,8 +599,16 @@ def train_encoder_heldout(
     full_sel = _merge_edge_indices(dataset.snapshots[sel_year], torch.device("cpu"))
     sel_mask = member_mask(dataset, [sel_year])
 
+    # Held-out dyads are removed from EVERY training year, not just the
+    # selection year: ties persist ~97% year to year, so leaving them in
+    # earlier years lets the encoder memorise them (re-audit 2026-11-27).
+    held_set = set(zip(held[0].tolist(), held[1].tolist()))
+    train_snaps = {y: (sel_train_snap if y == sel_year
+                       else remove_dyads(dataset.snapshots[y], held_set))
+                   for y in set(train_years)}
+
     def _snap(y):
-        return sel_train_snap if y == sel_year else dataset.snapshots[y]
+        return train_snaps[y]
 
     if verbose:
         print(f"[v3] training on {len(train_years)} year-steps "

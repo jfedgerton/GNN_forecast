@@ -29,7 +29,7 @@ Outputs (in --out-dir):
   ensemble_delta_summary.csv            per-focal delta cells
   ensemble_wedges_centroid.csv          wedge cells (focal_a < focal_b)
   significance_counts.csv               counts by family
-  top_stable_wedges.csv                 top 20 FDR-significant wedges
+  top_stable_wedges.csv (seed) or top_sig_wedges.csv (years)
   partner_degree_filter.csv             partner filter audit
 """
 from __future__ import annotations
@@ -60,8 +60,15 @@ SEED = 123
 
 
 def summarise_cells(df: pd.DataFrame, keys: List[str], cols: List[str],
-                    sd_tol: float = 1e-10) -> pd.DataFrame:
-    """Across-member summary per cell. n counts non-missing values."""
+                    sd_tol: float = 1e-10, bootstrap: bool = False) -> pd.DataFrame:
+    """Across-member summary per cell. n counts non-missing values.
+
+    bootstrap=False (seed mode): one-sample t on mean/(sd/sqrt(n)); this
+      measures STABILITY across initialisations, not sampling inference.
+    bootstrap=True (year mode): each member is one bootstrap replicate, so
+      sd itself estimates the standard error; mean/sd referred to t(n-1).
+      (Dividing by sqrt(n) again would shrink the SE as members are added.)
+    """
     g = df.groupby(keys)
     out = pd.DataFrame(index=g.size().index)
     for c in cols:
@@ -73,9 +80,15 @@ def summarise_cells(df: pd.DataFrame, keys: List[str], cols: List[str],
         out[f"{c}_lo"] = x.quantile(0.025)
         out[f"{c}_hi"] = x.quantile(0.975)
         degen = (out[f"{c}_sd"].fillna(0) < sd_tol) | (n < 2)
-        se = out[f"{c}_sd"] / np.sqrt(n)
-        t = out[f"{c}_mean"] / se.where(~degen)
-        out[f"{c}_p"] = 2 * stats.t.sf(np.abs(t), df=(n - 1).clip(lower=1))
+        if bootstrap:
+            # t with n-1 df rather than normal: with ~10 replicates the sd
+            # is itself noisy, so this is the conservative choice.
+            z = out[f"{c}_mean"] / out[f"{c}_sd"].where(~degen)
+            out[f"{c}_p"] = 2 * stats.t.sf(np.abs(z), df=(n - 1).clip(lower=1))
+        else:
+            se = out[f"{c}_sd"] / np.sqrt(n)
+            t = out[f"{c}_mean"] / se.where(~degen)
+            out[f"{c}_p"] = 2 * stats.t.sf(np.abs(t), df=(n - 1).clip(lower=1))
         out[f"{c}_degenerate"] = degen.astype(int)
     return out.reset_index()
 
@@ -259,7 +272,8 @@ def main() -> None:
     if len(modes) > 1:
         raise SystemExit(f"Mixed resample modes in {out_dir}: {modes}")
     if len(per_seed_sweeps) != args.n_members:
-        print(f"WARNING: found {len(per_seed_sweeps)} member files, expected {args.n_members}")
+        raise SystemExit(f"Found {len(per_seed_sweeps)} member files in {out_dir}, expected "
+                         f"{args.n_members}; remove stale files or fix --n-members.")
 
     print(f"\n=== Aggregating ensemble ({len(per_seed_sweeps)} members) ===")
     combined = pd.concat(per_seed_sweeps, ignore_index=True)
@@ -267,7 +281,10 @@ def main() -> None:
         "focal_is_endpoint", (combined["focal_ccode"] == combined["toggle_focal_ccode"]).astype(int))
     group_cols = ["toggle_focal_ccode", "partner_ccode", "layer_name",
                   "operation", "focal_ccode", "focal_is_endpoint"]
-    agg = summarise_cells(combined, group_cols, ["delta_centroid", "delta_cosine"], args.sd_tol)
+    mode = next(iter(modes))
+    boot = mode == "years"
+    agg = summarise_cells(combined, group_cols, ["delta_centroid", "delta_cosine"],
+                          args.sd_tol, bootstrap=boot)
     fam = ["operation", "focal_is_endpoint"]
     for c in ("delta_centroid", "delta_cosine"):
         agg[f"spread_excl0_{c}"] = ((agg[f"{c}_lo"] > 0) | (agg[f"{c}_hi"] < 0)).astype(int)
@@ -283,7 +300,7 @@ def main() -> None:
     wedges = pd.concat(wedge_frames, ignore_index=True)
     wkeys = ["toggle_focal_ccode", "partner_ccode", "layer_name", "operation",
              "focal_a_ccode", "focal_b_ccode", "wedge_involves_endpoint"]
-    wagg = summarise_cells(wedges, wkeys, ["wedge"], args.sd_tol)
+    wagg = summarise_cells(wedges, wkeys, ["wedge"], args.sd_tol, bootstrap=boot)
     wagg = wagg[wagg["focal_a_ccode"] < wagg["focal_b_ccode"]].reset_index(drop=True)
     wfam = ["operation", "wedge_involves_endpoint"]
     wagg["sig_fdr_wedge"] = fdr_by_family(wagg, "wedge_p", wfam, args.fdr_q, "bh")
@@ -302,7 +319,9 @@ def main() -> None:
                        "n_fdr_bh": int(sub["sig_fdr_delta_centroid"].sum()),
                        "n_fdr_by": int(sub["sig_by_delta_centroid"].sum())})
     counts = pd.DataFrame(counts)
-    counts["resample"] = next(iter(modes))
+    counts["resample"] = mode
+    counts["inference"] = ("bootstrap mean/sd ~ t(n-1) (sd = SE)" if boot
+                           else "seed stability t (not sampling inference)")
     counts["n_members"] = len(per_seed_sweeps)
     counts["fdr_q"] = args.fdr_q
     counts.to_csv(out_dir / "significance_counts.csv", index=False)
@@ -311,7 +330,15 @@ def main() -> None:
     sig = wagg[wagg["sig_fdr_wedge"] == 1].copy()
     sig["abs_mean"] = sig["wedge_mean"].abs()
     top = sig.sort_values("abs_mean", ascending=False).head(20)
-    top.to_csv(out_dir / "top_stable_wedges.csv", index=False)
+    # Seed mode measures stability, not inference: label columns/files so.
+    label = "stable" if not boot else "sig"
+    if not boot:
+        ren = lambda d: d.rename(columns=lambda c: c.replace("sig_fdr_", "stable_fdr_")
+                                 .replace("sig_by_", "stable_by_"))
+        agg, wagg, top = ren(agg), ren(wagg), ren(top)
+        agg.to_csv(out_dir / "ensemble_delta_summary.csv", index=False)
+        wagg.to_csv(out_dir / "ensemble_wedges_centroid.csv", index=False)
+    top.to_csv(out_dir / f"top_{label}_wedges.csv", index=False)
     print(f"Wrote top {len(top)} of {len(sig)} FDR-significant wedge cells "
           f"({len(wagg)} tested, {len(per_seed_sweeps)} members, resample={next(iter(modes))})")
 

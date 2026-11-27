@@ -24,12 +24,16 @@ inputs (cinc, lp_gdp, lp_pop, milex_log) and deg_any (rank-transform, OLS
 residualise, correlate residuals); top-k overlap with k = min(k, n);
 major_recall_at_k (NaN if no majors); AUC for major-power status.
 Pooled major-power AUC uses within-year percentile ranks, with a
-year-block bootstrap CI (1000 resamples, seed 123).
+state-cluster bootstrap CI (1000 resamples, seed 123).
 
 Pre-registered rule for neg_centroid (written to validation_verdict.csv):
   C1  pooled major-power AUC > 0.70 and its 95% CI lower bound > 0.50
-  C2  median partial rho with eigenvector > 0.20, year-bootstrap CI excludes 0
-  C3  median partial rho with betweenness > 0.20, year-bootstrap CI excludes 0
+      (CI: state-cluster bootstrap; majors are the same few states yearly)
+  C2  median partial rho with eigenvector > 0.20, CI excludes 0
+  C3  median partial rho with betweenness > 0.20, CI excludes 0
+      (C2/C3 CIs: moving-block bootstrap over years, block length 10)
+  Reported, not gated: C1 after removing the within-year cinc rank (cinc is
+  a model input, so C1 alone can pass by encoding cinc).
   PASS = C1 and C2 and C3.
 
 Outputs (<out-dir>):
@@ -116,12 +120,26 @@ def partial_spearman(df: pd.DataFrame, x: str, y: str, controls: list) -> float:
     return float(np.corrcoef(ex, ey)[0, 1])
 
 
-def year_block_ci(by_year_vals: pd.Series, stat=np.nanmedian, seed: int = SEED):
-    v = by_year_vals.dropna().to_numpy()
-    if len(v) < 3:
+BLOCK_LEN = 10   # years per block for the moving-block bootstrap
+
+
+def year_block_ci(by_year_vals: pd.Series, stat=np.nanmedian, seed: int = SEED,
+                  block_len: int = BLOCK_LEN):
+    """Moving-block bootstrap over consecutive years (values sorted by
+    year index). Adjacent-year graphs are near duplicates, so iid year
+    resampling would give CIs that are far too narrow."""
+    v = by_year_vals.sort_index().dropna().to_numpy()
+    n = len(v)
+    if n < 3:
         return float("nan"), float("nan")
+    L = min(block_len, n)
+    starts = np.arange(n - L + 1)
+    k = int(np.ceil(n / L))
     rng = np.random.default_rng(seed)
-    bs = [stat(v[rng.integers(0, len(v), len(v))]) for _ in range(N_BOOT)]
+    bs = []
+    for _ in range(N_BOOT):
+        idx = np.concatenate([np.arange(st, st + L) for st in rng.choice(starts, k)])[:n]
+        bs.append(stat(v[idx]))
     return float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))
 
 
@@ -261,7 +279,10 @@ def main() -> None:
     benches = ["cinc", "deg_any", "eigenvector", "pagerank", "betweenness"] + \
               [f"deg_{ln}" for ln in ds.layer_names] + \
               (["diplomatic"] if dip is not None else [])
-    controls = [c for c in PARTIAL_CONTROLS if c in sy.columns]
+    controls = [c for c in PARTIAL_CONTROLS if c in sy.columns and sy[c].notna().any()]
+    dropped_ctl = sorted(set(PARTIAL_CONTROLS) - set(controls))
+    if dropped_ctl:
+        print(f"WARNING: partial controls unavailable and dropped: {dropped_ctl}")
     by_year = []
     for y, g in sy.groupby("year"):
         g = g.set_index("ccode")
@@ -295,24 +316,47 @@ def main() -> None:
         lambda d: float((d.dropna() > 0).mean()) if d.notna().any() else np.nan).T
     share_pos.index = [f"share_years_pos_{c}" for c in share_pos.index]
 
-    # Pooled major-power AUC on within-year percentile ranks + year-block CI.
+    # Pooled major-power AUC on within-year percentile ranks, with a
+    # STATE-cluster bootstrap: the positives are the same handful of states
+    # every year, so states (not years) are the effective units.
     sy2 = sy.copy()
     pooled = {}
-    years_arr = np.array(sorted(sy2["year"].unique()))
+    states = np.array(sorted(sy2["ccode"].unique()))
     rng = np.random.default_rng(SEED)
-    boot_years = [years_arr[rng.integers(0, len(years_arr), len(years_arr))] for _ in range(N_BOOT)]
+    boot_states = [states[rng.integers(0, len(states), len(states))] for _ in range(N_BOOT)]
+    by_state = {cc: g.index.to_numpy() for cc, g in sy2.groupby("ccode")}
+    # cinc-adjusted score: within-year rank residual of the score on cinc rank
     for s_ in scores:
         sy2[f"pct_{s_}"] = sy2.groupby("year")[s_].rank(pct=True)
-        est = auc_binary(sy2[f"pct_{s_}"].values, sy2["major_power"].values)
-        by_y = {y: g for y, g in sy2.groupby("year")}
+        if "cinc" in sy2 and sy2["cinc"].notna().any():
+            sy2["_cr"] = sy2.groupby("year")["cinc"].rank(pct=True)
+            def _resid(g):
+                ok = g[[f"pct_{s_}", "_cr"]].dropna()
+                r = pd.Series(np.nan, index=g.index)
+                if len(ok) > 3:
+                    beta = np.polyfit(ok["_cr"], ok[f"pct_{s_}"], 1)
+                    r.loc[ok.index] = ok[f"pct_{s_}"] - np.polyval(beta, ok["_cr"])
+                return r
+            sy2[f"adj_{s_}"] = sy2.groupby("year", group_keys=False).apply(_resid)
+        else:
+            sy2[f"adj_{s_}"] = np.nan
+    for s_ in scores:
+        col = f"pct_{s_}"
+        est = auc_binary(sy2[col].values, sy2["major_power"].values)
         bs = []
-        for yrs in boot_years:
-            d = pd.concat([by_y[y] for y in yrs])
-            bs.append(auc_binary(d[f"pct_{s_}"].values, d["major_power"].values))
+        for st in boot_states:
+            idx = np.concatenate([by_state[c] for c in st])
+            d = sy2.loc[idx]
+            bs.append(auc_binary(d[col].values, d["major_power"].values))
         bs = np.array(bs, dtype=float)
-        pooled[s_] = (est, float(np.nanpercentile(bs, 2.5)), float(np.nanpercentile(bs, 97.5)))
+        ok = sy2[f"adj_{s_}"].notna()
+        adj = (auc_binary(sy2.loc[ok, f"adj_{s_}"].values, sy2.loc[ok, "major_power"].values)
+               if ok.any() else float("nan"))
+        pooled[s_] = (est, float(np.nanpercentile(bs, 2.5)), float(np.nanpercentile(bs, 97.5)), adj)
     pooled_df = pd.DataFrame({s_: {"pooled_auc_major": v[0], "pooled_auc_major_lo": v[1],
-                                   "pooled_auc_major_hi": v[2]} for s_, v in pooled.items()})
+                                   "pooled_auc_major_hi": v[2],
+                                   "pooled_auc_major_cinc_adjusted": v[3]}
+                              for s_, v in pooled.items()})
     out = pd.concat([summ, share_pos, pooled_df])
     out.to_csv(out_dir / "validation_summary.csv")
     print("\nMedian across years (rows = metric, cols = embeddedness score):")
@@ -320,13 +364,13 @@ def main() -> None:
 
     # Pre-registered verdict for the primary score.
     prim = by_year[by_year["score"] == "neg_centroid"]
-    auc, lo, hi = pooled["neg_centroid"]
+    auc, lo, hi, auc_adj = pooled["neg_centroid"]
     verdict = [{"criterion": "C1_pooled_major_auc", "estimate": auc, "ci_lo": lo, "ci_hi": hi,
                 "rule": "estimate > 0.70 and ci_lo > 0.50",
                 "pass": bool(auc > 0.70 and lo > 0.50)}]
     for cname, col in (("C2_partial_rho_eigenvector", "prho_eigenvector"),
                        ("C3_partial_rho_betweenness", "prho_betweenness")):
-        v = prim[col] if col in prim else pd.Series(dtype=float)
+        v = prim.set_index("year")[col] if col in prim else pd.Series(dtype=float)
         med = float(v.median()) if v.notna().any() else float("nan")
         clo, chi = year_block_ci(v)
         verdict.append({"criterion": cname, "estimate": med, "ci_lo": clo, "ci_hi": chi,
@@ -337,7 +381,10 @@ def main() -> None:
     verdict = pd.concat([verdict, pd.DataFrame([{
         "criterion": "OVERALL", "estimate": np.nan, "ci_lo": np.nan, "ci_hi": np.nan,
         "rule": "C1 and C2 and C3 (score = neg_centroid, fixed in advance)",
-        "pass": overall}])], ignore_index=True)
+        "pass": overall},
+        {"criterion": "reported_C1_cinc_adjusted_auc", "estimate": auc_adj, "ci_lo": np.nan,
+         "ci_hi": np.nan, "rule": "not gated; AUC after removing within-year cinc rank",
+         "pass": np.nan}])], ignore_index=True)
     verdict["partial_controls"] = ",".join(controls)
     verdict.to_csv(out_dir / "validation_verdict.csv", index=False)
     print("\nPre-registered verdict (neg_centroid):")

@@ -20,7 +20,10 @@ Baselines (from data at or before split_year):
 Pre-specified primary baseline per evaluation (fixed before seeing results):
   overall = persistence, formation = common_nbrs, dissolution = layer_count.
 For each, GNN minus primary baseline with a paired bootstrap 95% CI
-(1000 resamples of positives and negatives, seed 123).
+(1000 resamples of positives and negatives, seed 123). Caveat: dyads
+share nodes, so iid dyad resampling understates variance; the CIs are
+per cell (no multiplicity control) and descriptive, not a coded gate.
+Formation/dissolution use only layers observed at both years.
 
 Outputs (in --out-dir):
   walk_forward_eval_by_pair_set.csv   one row per split x h x eval x scorer
@@ -79,6 +82,16 @@ def adjacency_count(snap, n: int) -> np.ndarray:
     return c
 
 
+def merged_on_layers(snap, layers) -> torch.LongTensor:
+    """Unique dyads (both directions) tied in any of `layers` in snap."""
+    parts = [snap.edge_indices[ln] for ln in layers
+             if snap.layer_mask.get(ln, False) and snap.edge_indices[ln].numel() > 0]
+    if not parts:
+        return torch.zeros(2, 0, dtype=torch.long)
+    d = unique_dyads(torch.cat(parts, dim=1))
+    return torch.cat([d, d.flip(0)], dim=1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default="data/processed")
@@ -113,6 +126,8 @@ def main() -> None:
     print(f"Dataset: {len(ds.years)} years, {n} nodes, layers={ds.layer_names}")
 
     gnn_ref = None
+    if not args.gnn_backtest:
+        print("WARNING: --gnn-backtest not given; the overall-pair identity with 08 is NOT checked.")
     if args.gnn_backtest:
         gnn_ref = pd.read_csv(args.gnn_backtest).set_index(["split_year", "horizon"])["link_pred_auc"]
 
@@ -158,18 +173,26 @@ def main() -> None:
             pr = sample_auc_pairs(target, n, n_neg=args.n_neg, node_mask=mm)
             if pr is not None:
                 pair_sets["overall"] = pr
-            # formation
-            t_d = unique_dyads(target); s_set = set(map(tuple, unique_dyads(split_edges).T.tolist()))
+            # formation / dissolution use ONLY layers observed at both split
+            # and target year, so a layer's coverage gap (e.g. Kinne DCA
+            # ending ~2010) is not miscounted as dissolution or formation.
+            common = [ln for ln in ds.layer_names
+                      if snap_t.layer_mask.get(ln, False)
+                      and ds.snapshots[ty].layer_mask.get(ln, False)]
+            target_c = merged_on_layers(ds.snapshots[ty], common)
+            split_c = merged_on_layers(snap_t, common)
+            t_d = unique_dyads(target_c); s_set = set(map(tuple, unique_dyads(split_c).T.tolist()))
             new = [d for d in map(tuple, t_d.T.tolist()) if d not in s_set]
             if new:
                 new_ei = torch.tensor(new, dtype=torch.long).T
                 both = torch.cat([target, split_edges], dim=1) if split_edges.numel() else target
+                # negatives exclude ties at either year in ANY layer
                 pr = sample_auc_pairs(new_ei, n, n_neg=args.n_neg, node_mask=mm,
                                       exclude_edge_index=both)
                 if pr is not None:
                     pair_sets["formation"] = pr
             # dissolution (all member dyads tied at split; no sampling)
-            sd = unique_dyads(split_edges)
+            sd = unique_dyads(split_c)
             if sd.numel() > 0:
                 ok = (mm[sd[0]] & mm[sd[1]])
                 sd = sd[:, ok]
@@ -187,7 +210,8 @@ def main() -> None:
                                  "evaluation": ev, "scorer": k,
                                  "auc": auc_from_pair_scores(sp, sn),
                                  "n_pos": len(sp), "n_neg": len(sn)})
-                if ev == "overall" and gnn_ref is not None and (split, h) in gnn_ref.index:
+                if (ev == "overall" and gnn_ref is not None and (split, h) in gnn_ref.index
+                        and np.isfinite(gnn_ref.loc[(split, h)])):
                     ref = float(gnn_ref.loc[(split, h)])
                     got = auc_from_pair_scores(*pair_scores["gnn"])
                     assert abs(ref - got) < 1e-6, (
@@ -203,6 +227,7 @@ def main() -> None:
                     bs.append(auc_from_pair_scores(gp[ip], gn[ineg])
                               - auc_from_pair_scores(bp[ip], bn[ineg]))
                 comps.append({"split_year": split, "horizon": h, "evaluation": ev,
+                              "layers_used": ",".join(common) if ev != "overall" else "all",
                               "primary_baseline": base, "gnn_minus_primary": diff,
                               "ci_lo": float(np.percentile(bs, 2.5)),
                               "ci_hi": float(np.percentile(bs, 97.5)),

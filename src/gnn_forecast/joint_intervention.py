@@ -135,10 +135,13 @@ def run_joint_intervention(
 
     # Edge toggle first, so a no-op is detected before any other work.
     layer_has_data = snap.layer_mask.get(config.layer_name, False)
-    if not layer_has_data and config.operation == "remove":
+    if not layer_has_data:
+        # A no-data year is a coverage gap; adding one tie there would make
+        # a layer holding only that tie (normalised weight 1), overstating
+        # the effect. Skip both operations (re-audit 2026-11-27).
         raise NoOpInterventionError(
             f"{config.label}: layer {config.layer_name} has no data in "
-            f"{cascade_year}; nothing to remove.")
+            f"{cascade_year}; skipped (coverage gap).")
     mod_ei, mod_ew, edge_changed = toggle_dyad(
         base_ei, base_ew, config.layer_name, focal_idx, partner_idx,
         config.operation, device,
@@ -150,7 +153,6 @@ def run_joint_intervention(
             f"{cascade_year} (tie state already matches)."
         )
     mod_mask = dict(snap.layer_mask)
-    mod_mask[config.layer_name] = True   # an added tie makes the layer present
 
     # Baseline centroid distance
     with torch.no_grad():

@@ -360,9 +360,9 @@ def run_edge_scenario_forecast(
     then roll the GRU forward from the counterfactual window.
 
     A year is skipped (and listed in years_skipped) if the operation is a
-    no-op there (removing a tie that does not exist, or from a layer with
-    no data; adding one that exists). An add on an empty layer is applied
-    and the layer marked present. With strict=True, a scenario that changes
+    no-op there (removing a tie that does not exist; adding one that
+    exists) or the layer has no data that year (a coverage gap; both
+    operations are skipped). With strict=True, a scenario that changes
     no year INSIDE the GRU window raises NoOpInterventionError, so a
     mislabelled scenario cannot silently report a zero effect. Partial
     windows are allowed but recorded (n_window_years_changed).
@@ -399,7 +399,9 @@ def run_edge_scenario_forecast(
     for y in perturb_years:
         snap = dataset.snapshots[y]
         has_data = snap.layer_mask.get(config.layer_name, False)
-        if not has_data and config.operation == "remove":
+        if not has_data:
+            # Coverage gap: skip both add and remove (an add would create a
+            # one-tie layer with inflated normalised weight).
             years_skipped.append(y)
             continue
         base_ei = {k: v.to(device) for k, v in snap.edge_indices.items()}
@@ -412,7 +414,6 @@ def run_edge_scenario_forecast(
             years_skipped.append(y)
             continue
         mod_mask = dict(snap.layer_mask)
-        mod_mask[config.layer_name] = True   # an added tie makes the layer present
         nf = feat_set.by_year[y].to(device)
         with torch.no_grad():
             cf_emb[y] = encoder(nf, mod_ei, mod_ew, mod_mask).detach().cpu()

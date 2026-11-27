@@ -10,7 +10,8 @@
 # Rules:
 #   * A capital is assigned to a year if it held on 1 January of that
 #     year (matches add_capital_distance(transsum = "jan1")). So Brazil is
-#     Rio de Janeiro in 1960 and Brasilia from 1961.
+#     Rio de Janeiro in 1960 and Brasilia from 1961. A state entering
+#     mid-year gets the first capital in force that year.
 #   * Years after the table's coverage end (2024-12-31) carry the last
 #     known capital forward.
 #   * Brasilia is stored at Brazil's centroid in the source table; it is
@@ -41,8 +42,12 @@ get_capital_coords <- function(start_year, end_year) {
               enddate = as.Date(enddate),
               capcity_lat = as.numeric(lat),
               capcity_lon = as.numeric(lng)) %>%
-    mutate(capcity_lat = ifelse(grepl("^Bras[ií]lia", capital), -15.79, capcity_lat),
-           capcity_lon = ifelse(grepl("^Bras[ií]lia", capital), -47.88, capcity_lon))
+    # Brasilia: identified by ccode and start date (ASCII-safe; no regex
+    # on the accented name, which can fail under LANG=C).
+    mutate(is_bsb = ccode == 140L & stdate >= as.Date("1960-01-01"),
+           capcity_lat = ifelse(is_bsb, -15.79, capcity_lat),
+           capcity_lon = ifelse(is_bsb, -47.88, capcity_lon)) %>%
+    select(-is_bsb)
 
   if (any(abs(caps2$capcity_lat) > 90, na.rm = TRUE) ||
       any(abs(caps2$capcity_lon) > 180, na.rm = TRUE)) {
@@ -51,15 +56,27 @@ get_capital_coords <- function(start_year, end_year) {
 
   coverage_end <- as.integer(format(max(caps2$enddate, na.rm = TRUE), "%Y"))
   grid <- tidyr::expand_grid(ccode = unique(caps2$ccode), year = start_year:end_year) %>%
-    mutate(jan1 = as.Date(sprintf("%d-01-01", pmin(year, coverage_end))))
+    mutate(jan1 = as.Date(sprintf("%d-01-01", pmin(year, coverage_end))),
+           dec31 = as.Date(sprintf("%d-12-31", pmin(year, coverage_end))))
 
-  out <- grid %>%
-    inner_join(caps2, by = "ccode", relationship = "many-to-many") %>%
+  joined <- grid %>% inner_join(caps2, by = "ccode", relationship = "many-to-many")
+  on_jan1 <- joined %>%
     filter(stdate <= jan1, is.na(enddate) | enddate >= jan1) %>%
     arrange(ccode, year, stdate) %>%
     group_by(ccode, year) %>%
     slice_tail(n = 1) %>%          # latest capital in force on 1 Jan
-    ungroup() %>%
+    ungroup()
+  # Entry years with a mid-year stdate have no capital on 1 January; use the
+  # first capital in force at any point that year (re-audit 2026-11-27).
+  in_year <- joined %>%
+    anti_join(on_jan1, by = c("ccode", "year")) %>%
+    filter(stdate <= dec31, is.na(enddate) | enddate >= jan1) %>%
+    arrange(ccode, year, stdate) %>%
+    group_by(ccode, year) %>%
+    slice_head(n = 1) %>%
+    ungroup()
+  out <- bind_rows(on_jan1, in_year) %>%
+    arrange(ccode, year) %>%
     select(ccode, year, capcity_lat, capcity_lon)
 
   # Known-point checks: Washington DC, and Brasilia after the move.

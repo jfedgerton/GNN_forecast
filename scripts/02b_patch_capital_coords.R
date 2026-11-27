@@ -45,7 +45,9 @@ if (miss > 0.05 || any(miss_by_year$m > 0.10)) {
   stop("Too many missing coordinates; inspect scripts/R/capital_coords.R output.")
 }
 
-already <- !any(is.na(nf$lat)) &&
+# Already patched = identical coordinates (NA in the same places; up to 5%
+# NA is allowed after a patch, so do not require zero NA).
+already <- identical(is.na(nf$lat), is.na(out$lat)) &&
   isTRUE(all.equal(nf$lat, out$lat, tolerance = 1e-6)) &&
   isTRUE(all.equal(nf$lon, out$lon, tolerance = 1e-6))
 if (already) {

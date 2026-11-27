@@ -18,6 +18,12 @@ set +u; source hpc/activate.sh; set -u
 export PYTHONHASHSEED=123
 export PYTHONPATH=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/src:${PYTHONPATH:-}
 echo "Start: $(date)  commit: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# Prechecks (re-audit): R packages new enough for cow_capitals stdate/enddate
+Rscript -e 'stopifnot(packageVersion("peacesciencer") >= "1.2.0"); library(tidyr); library(dplyr); library(readr); print(max(peacesciencer::cow_capitals$enddate, na.rm = TRUE))'
+# Inspect an existing backup before trusting it (Round-1 02b wrote before backing up)
+if [ -f data/processed/node_features_pre_latlon.csv ]; then
+  echo "NOTE: node_features_pre_latlon.csv already exists; it is kept. Confirm it is the original."
+fi
 # Fill lat/lon in node_features.csv (backup -> node_features_pre_latlon.csv)
 Rscript scripts/02b_patch_capital_coords.R data/processed/node_features.csv
 # Write the two separate ATOP alliance layers (03 never ran with them on Roar)

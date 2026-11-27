@@ -161,7 +161,7 @@ def fig_planted_edge_recovery(outputs_dir: Path, figures_dir: Path):
     if not path.exists():
         print(f"  skip planted_edge_recovery: {path} not found")
         return False
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, keep_default_na=False, na_values=[""])  # keep "null" a string
     col = "rank_pct_move" if "rank_pct_move" in df.columns else "rank_centroid"
     fig, ax = plt.subplots(figsize=(8, 4.5))
     parts = []
@@ -417,7 +417,7 @@ def fig_recovery_distribution(outputs_dir: Path, figures_dir: Path):
     if not path.exists():
         print(f"  skip recovery_distribution: {path} not found")
         return False
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, keep_default_na=False, na_values=[""])  # keep "null" a string
     col = "rank_move" if "rank_move" in df.columns else "rank_centroid"
     n_max = int(df["n_candidates"].max()) if "n_candidates" in df.columns else int(df[col].max())
     bins = np.arange(0.5, n_max + 1.5, 1)
@@ -522,20 +522,28 @@ def fig_horizon_decay(outputs_dir: Path, figures_dir: Path) -> None:
     horizons = sorted(summary["horizon"].unique())
     fig, axes = plt.subplots(1, 3, figsize=(13, 4))
 
+    # (summary column from 08, per-split column from 08, label)
     panels = [
-        ("mean_mse",            "Mean embedding MSE",        "lower right"),
-        ("mean_auc",            "Mean link-prediction AUC",  "upper right"),
-        ("mean_centroid_drift", "Mean centroid drift",       "lower right"),
+        ("mean_mse",      "embedding_mse",  "Mean embedding MSE"),
+        ("mean_auc",      "link_pred_auc",  "Mean link-prediction AUC"),
+        ("mean_cd_drift", "centroid_drift", "Mean centroid drift"),
     ]
-    for ax, (col, ylab, _) in zip(axes, panels):
+    base_path = outputs_dir / "walk_forward" / "walk_forward_eval_by_pair_set.csv"
+    base = pd.read_csv(base_path) if base_path.exists() else None
+    for ax, (col, raw_col, ylab) in zip(axes, panels):
         if col not in summary.columns:
             ax.text(0.5, 0.5, f"{col}\nnot in summary", ha="center", va="center")
             ax.set_axis_off(); continue
         means = summary.set_index("horizon").loc[horizons, col].values
         ax.plot(horizons, means, marker="o", linewidth=2, color="#1f4e79")
         # If we have the per-split file, overlay points + min/max envelope
-        if full is not None and col.replace("mean_", "") in full.columns:
-            raw_col = col.replace("mean_", "")
+        if col == "mean_auc" and base is not None:
+            pb = (base[(base["evaluation"] == "overall") & (base["scorer"] == "persistence")]
+                  .groupby("horizon")["auc"].mean().reindex(horizons))
+            ax.plot(horizons, pb.values, marker="s", ls="--", color="C3",
+                    label="Persistence baseline (same pairs)")
+            ax.legend(fontsize=7, loc="lower left")
+        if full is not None and raw_col in full.columns:
             for h in horizons:
                 vals = full[full["horizon"] == h][raw_col].dropna().values
                 if len(vals):
@@ -545,7 +553,10 @@ def fig_horizon_decay(outputs_dir: Path, figures_dir: Path) -> None:
         ax.set_ylabel(ylab)
         ax.set_xticks(horizons)
         ax.grid(True, alpha=0.3)
-    fig.suptitle("Walk-forward backtest: horizon decay")
+    n_by_h = summary.set_index("horizon")["n_splits"].to_dict() if "n_splits" in summary else {}
+    fig.suptitle("Walk-forward backtest: horizon decay"
+                 + (" (splits per horizon: " + ", ".join(f"h{int(h)}={int(n)}" for h, n in n_by_h.items()) + ")"
+                    if n_by_h else ""))
     _save(fig, figures_dir / "fig_horizon_decay.png")
 
 
@@ -641,6 +652,8 @@ def main() -> None:
 
     print(f"\nDone. {n_ok} figures generated, {n_skip} skipped (missing inputs), "
           f"{n_fail} errored.")
+    if n_fail:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

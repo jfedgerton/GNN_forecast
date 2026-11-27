@@ -407,7 +407,11 @@ def multi_focal_edge_sweep(
             tf_idx = ccode_to_idx[tf_cc]
             plist = list(partner_ccodes)
             if include_focal_focal:
-                plist += [f for f in focal_ccodes if f > tf_cc and f not in plist]
+                # each focal-focal dyad once: skip only if the other focal
+                # also toggles and will cover the pair (re-audit 2026-11-27)
+                plist += [f for f in focal_ccodes
+                          if f != tf_cc and f not in plist
+                          and (f > tf_cc or f not in tf_list)]
             for partner_ccode in plist:
                 if partner_ccode == tf_cc:
                     continue
@@ -421,6 +425,10 @@ def multi_focal_edge_sweep(
             for ln in active_layers:
                 for op in operations:
                     jobs.append((-1, partner_ccode, ln, op))
+
+    # partner_k random targets: never focals, never non-members that year
+    member_set = set(int(m) for m in members) if members is not None else set(range(dataset.num_nodes))
+    excl_targets = list(focal_indices) + [i for i in range(dataset.num_nodes) if i not in member_set]
 
     rows: List[Dict] = []
     print(f"[multi-focal:{mode}] {len(jobs)} perturbations over "
@@ -440,7 +448,7 @@ def multi_focal_edge_sweep(
                 [int(target_seed), int(partner_ccode), layer_pos.get(ln, 0), op_code[op]])
             mod_ei, mod_ew = _modify_edges_symmetric(
                 base_ei, base_ew, ln, p_idx, op, symmetric_n_edges,
-                dataset.num_nodes, device, rng=job_rng, exclude=focal_indices,
+                dataset.num_nodes, device, rng=job_rng, exclude=excl_targets,
             )
             n_changed = abs(
                 int(unique_dyad_degree(mod_ei[ln], dataset.num_nodes)[p_idx])

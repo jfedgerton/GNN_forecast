@@ -32,7 +32,7 @@ from gnn_forecast.heterogeneous_model import (
 )
 from gnn_forecast.diagnostic_v3 import (
     MultiplexTemporalDataset, _merge_edge_indices, infonce_loss,
-    stratified_link_auc,
+    stratified_link_auc, train_encoder_heldout, member_mask, member_indices,
 )
 from gnn_forecast.node_features import NodeFeatureSet
 from gnn_forecast.forecast_v3 import (
@@ -59,6 +59,10 @@ def filter_dataset_to_split(
         idx_to_ccode=dataset.idx_to_ccode,
         snapshots=snapshots,
         nodes_df=dataset.nodes_df,
+        members_by_year=(
+            {y: dataset.members_by_year[y] for y in years}
+            if getattr(dataset, "members_by_year", None) else None
+        ),
     )
     truncated_feats = NodeFeatureSet(
         feature_names=feat_set.feature_names,
@@ -84,62 +88,15 @@ def train_split_encoder(
     seed: int = SEED,
     device: Optional[torch.device] = None,
 ) -> Tuple[HeterogeneousEncoder, int, float]:
-    """Train an R-GCN encoder on a truncated dataset; return (encoder,
-    best_epoch, best_auc) using the same early-stopping protocol as
-    the headline diagnostic."""
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    torch.manual_seed(seed); np.random.seed(seed)
-
-    cfg = HeterogeneousEncoderConfig(
-        relation_names=list(train_dataset.layer_names),
-        raw_feat_dim=train_feats.num_features,
-        identity_dim=identity_dim,
-        hidden_dim=hidden_dim,
-        emb_dim=emb_dim,
-        dropout=0.2,
+    """Train an R-GCN encoder on a truncated dataset with the same HELD-OUT
+    checkpoint selection as the headline diagnostic (2026-11-27)."""
+    r = train_encoder_heldout(
+        train_dataset, train_feats.by_year, train_feats.num_features,
+        num_epochs=num_epochs, learning_rate=learning_rate, hidden_dim=hidden_dim,
+        emb_dim=emb_dim, identity_dim=identity_dim, num_neg_per_pos=num_neg_per_pos,
+        temperature=temperature, seed=seed, device=device, verbose=False,
     )
-    encoder = HeterogeneousEncoder(train_dataset.num_nodes, cfg).to(device)
-    opt = torch.optim.Adam(encoder.parameters(), lr=learning_rate, weight_decay=1e-5)
-
-    best_auc = -1.0
-    best_epoch = 0
-    best_state = {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()}
-
-    for epoch in range(num_epochs):
-        encoder.train()
-        for year in train_dataset.years:
-            snap = train_dataset.snapshots[year]
-            nf = train_feats.by_year[year].to(device)
-            ei = {k: v.to(device) for k, v in snap.edge_indices.items()}
-            ew = {k: v.to(device) for k, v in snap.edge_weights.items()}
-            merged = _merge_edge_indices(snap, device)
-            if merged.numel() == 0:
-                continue
-            emb = encoder(nf, ei, ew, snap.layer_mask)
-            loss = infonce_loss(emb, merged, num_neg_per_pos, temperature)
-            opt.zero_grad(); loss.backward(); opt.step()
-
-        # Eval on the most recent training year's stratified AUC
-        encoder.eval()
-        with torch.no_grad():
-            year = train_dataset.years[-1]
-            snap = train_dataset.snapshots[year]
-            nf = train_feats.by_year[year].to(device)
-            ei = {k: v.to(device) for k, v in snap.edge_indices.items()}
-            ew = {k: v.to(device) for k, v in snap.edge_weights.items()}
-            emb = encoder(nf, ei, ew, snap.layer_mask)
-            merged = _merge_edge_indices(snap, device)
-            auc = stratified_link_auc(emb, merged, train_dataset.num_nodes)
-
-        if auc > best_auc:
-            best_auc = auc
-            best_epoch = epoch + 1
-            best_state = {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()}
-
-    encoder.load_state_dict(best_state)
-    encoder.eval()
-    return encoder, best_epoch, best_auc
+    return r["encoder"], r["best_epoch"], r["best_auc"]
 
 
 def encode_target_years(
@@ -188,6 +145,8 @@ def run_walk_forward_split(
     gru_epochs: int = 200,
     seed: int = SEED,
     device: Optional[torch.device] = None,
+    node_features_path=None,
+    save_forecasts_dir=None,
 ) -> List[WalkForwardResult]:
     """For one split_year:
       1. Truncate dataset/features at split_year.
@@ -196,7 +155,19 @@ def run_walk_forward_split(
       4. For each horizon h, roll GRU forward to split_year + h.
       5. Score forecasted embedding against actual encoded embedding
          at split_year + h (using the truncated encoder applied to
-         the full dataset's later year)."""
+         the full dataset's later year).
+
+    2026-11-27: if node_features_path is given, features are reloaded with
+    imputation and scaling fitted on years <= split_year (no look-ahead).
+    AUC uses unique member dyads (members at both split and target year).
+    If save_forecasts_dir is given, forecast embeddings are saved as
+    forecast_s{split}_h{h}.pt for scripts/08b.
+    """
+    if node_features_path is not None:
+        from gnn_forecast.node_features import load_node_features
+        from pathlib import Path as _P
+        full_feats = load_node_features(_P(node_features_path), full_dataset.ccode_to_idx,
+                                        full_dataset.years, fit_end_year=split_year)
     train_dataset, train_feats = filter_dataset_to_split(
         full_dataset, full_feats, split_year,
     )
@@ -233,12 +204,21 @@ def run_walk_forward_split(
         mse = float(((f - a) ** 2).mean().item())
         actual_snap = full_dataset.snapshots[ty]
         actual_merged = _merge_edge_indices(actual_snap, torch.device("cpu"))
+        mm = member_mask(full_dataset, [split_year, ty])
         if actual_merged.numel() > 0:
-            auc = stratified_link_auc(f, actual_merged.cpu(), full_dataset.num_nodes)
-            n_edges = int(actual_merged.size(1))
+            auc = stratified_link_auc(f, actual_merged.cpu(), full_dataset.num_nodes,
+                                      node_mask=mm)
+            n_edges = int(actual_merged.size(1) // 2)  # unique dyads
         else:
             auc = float("nan"); n_edges = 0
-        cd_f = centroid_distance(f); cd_a = centroid_distance(a)
+        if save_forecasts_dir is not None:
+            from pathlib import Path as _P
+            _P(save_forecasts_dir).mkdir(parents=True, exist_ok=True)
+            torch.save({"forecast": f, "split_year": split_year, "horizon": h,
+                        "num_nodes": full_dataset.num_nodes},
+                       _P(save_forecasts_dir) / f"forecast_s{split_year}_h{h}.pt")
+        members_t = member_indices(full_dataset, ty)
+        cd_f = centroid_distance(f, members_t); cd_a = centroid_distance(a, members_t)
         cd_drift = float((cd_f - cd_a).abs().mean().item())
         results.append(WalkForwardResult(
             split_year=split_year, horizon=h, target_year=ty,
@@ -259,6 +239,8 @@ def run_walk_forward_study(
     gru_epochs: int = 200,
     seed: int = SEED,
     device: Optional[torch.device] = None,
+    node_features_path=None,
+    save_forecasts_dir=None,
 ) -> pd.DataFrame:
     """Run all (split, horizon) combinations. Returns long-form DataFrame."""
     rows = []
@@ -268,6 +250,8 @@ def run_walk_forward_study(
             horizons=horizons, seq_len=seq_len,
             encoder_epochs=encoder_epochs, gru_epochs=gru_epochs,
             seed=seed, device=device,
+            node_features_path=node_features_path,
+            save_forecasts_dir=save_forecasts_dir,
         )
         for r in results:
             rows.append({

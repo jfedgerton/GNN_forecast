@@ -77,7 +77,8 @@ panel <- tryCatch(
 # The previous version read `cow_states$caplat/caplong`, which do not
 # exist, and the tryCatch swallowed the error, so lat/lon were 100% NA in
 # node_features.csv. Coordinates now come from get_capital_coords() in
-# scripts/R/capital_coords.R, which stops loudly if it cannot find them.
+# scripts/R/capital_coords.R (peacesciencer::cow_capitals), which stops
+# loudly if it cannot find them.
 source(file.path("scripts", "R", "capital_coords.R"))
 cap_coords <- get_capital_coords(start_year, end_year)
 panel <- panel %>% left_join(cap_coords, by = c("ccode", "year"))

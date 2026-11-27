@@ -45,11 +45,8 @@ SEED = 123
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    """Keep only rows where (source_ccode, year) AND (target_ccode, year) are COW."""
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def merge_audit(
@@ -108,7 +105,7 @@ def main() -> None:
     ap.add_argument("--num-epochs", type=int, default=200)
     ap.add_argument("--out-dir", default="outputs/diagnostic_v3")
     ap.add_argument("--layers", nargs="*", default=None,
-                    help="Subset of strategic layers to use (default: all available). "
+                    help="Subset of strategic layers (default: the six DEFAULT_LAYERS; all must exist). "
                          f"Options: {list(STRATEGIC_LAYER_PATTERNS.keys())}")
     args = ap.parse_args()
 
@@ -155,6 +152,7 @@ def main() -> None:
     dataset = build_sparse_dataset(
         cow_filtered,
         year_range=(args.start_year, args.end_year),
+        cow_set=cow_set,
     )
     print(f"  {len(dataset.years)} years, {dataset.num_nodes} nodes, "
           f"{len(dataset.layer_names)} layers")

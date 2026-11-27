@@ -10,8 +10,8 @@ ties were chosen by ccode order rather than the named focal-partner tie.
 
 Inputs:  outputs/diagnostic_v3/diagnostic_v3_encoder.pt
          outputs/forecast/gru_weights.pt
-Output:  <out-dir>/edge_scenario_trajectories.csv  (baseline + cf rows,
-                                                    plus delta vs baseline)
+Output:  <out-dir>/edge_scenario_trajectories.csv  (one row per scenario-year:
+                                                    cf values, *_baseline and delta_* columns)
          <out-dir>/edge_scenario_audit.csv         (years changed/skipped)
 """
 from __future__ import annotations
@@ -33,16 +33,15 @@ from gnn_forecast.node_features import load_node_features
 from gnn_forecast.forecast_v3 import (
     EmbeddingGRU, EDGE_SCENARIOS, run_edge_scenario_forecast,
 )
+from gnn_forecast.edge_intervention import NoOpInterventionError
 from gnn_forecast.counterfactual import MAJOR_POWER_CCODES
 
 SEED = 123
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def main() -> None:
@@ -72,7 +71,7 @@ def main() -> None:
         ].copy()
         for name, df in layer_dfs.items()
     }
-    dataset = build_sparse_dataset(cow_filtered, year_range=(args.start_year, args.end_year))
+    dataset = build_sparse_dataset(cow_filtered, year_range=(args.start_year, args.end_year), cow_set=cow_set)
     feat_set = load_node_features(Path(args.node_features), dataset.ccode_to_idx, dataset.years)
 
     enc_payload = torch.load(args.encoder, map_location="cpu", weights_only=False)
@@ -94,7 +93,8 @@ def main() -> None:
            or scenario.layer_name not in dataset.layer_names:
             print(f"  SKIP {scenario.label} (node or layer not in dataset)")
             audit.append({"scenario": scenario.label, "status": "skipped_missing",
-                          "years_changed": "", "years_skipped": ""})
+                          "years_changed": "", "years_skipped": "",
+                          "n_window_years_changed": 0, "reason": "node or layer missing"})
             continue
         print(f"  forecasting {scenario.label} ...")
         try:
@@ -103,15 +103,20 @@ def main() -> None:
                 forecast_until_year=args.forecast_until, seq_len=seq_len,
                 strict=True,
             )
-        except ValueError as e:
+        except NoOpInterventionError as e:
             print(f"  SKIP {e}")
             audit.append({"scenario": scenario.label, "status": "skipped_noop",
-                          "years_changed": "", "years_skipped": ""})
+                          "years_changed": "", "years_skipped": "",
+                          "n_window_years_changed": 0, "reason": str(e)})
             continue
         print(f"    changed years {result.years_changed}; skipped {result.years_skipped}")
-        audit.append({"scenario": scenario.label, "status": "ok",
+        status = ("ok" if result.n_window_years_changed == result.window_len
+                  else "ok_partial_window")
+        audit.append({"scenario": scenario.label, "status": status,
                       "years_changed": " ".join(map(str, result.years_changed)),
-                      "years_skipped": " ".join(map(str, result.years_skipped))})
+                      "years_skipped": " ".join(map(str, result.years_skipped)),
+                      "n_window_years_changed": result.n_window_years_changed,
+                      "reason": ""})
         base = result.trajectory_baseline.copy()
         cf = result.trajectory_counterfactual.copy()
         # Pair cf with baseline by year so the effect is explicit.
@@ -125,6 +130,8 @@ def main() -> None:
         merged["partner_ccode"] = scenario.partner_ccode
         merged["layer_name"] = scenario.layer_name
         merged["operation"] = scenario.operation
+        merged["n_window_years_changed"] = result.n_window_years_changed
+        merged["window_len"] = result.window_len
         merged["focal_name"] = MAJOR_POWER_CCODES.get(scenario.focal_ccode, str(scenario.focal_ccode))
         rows.append(merged)
 

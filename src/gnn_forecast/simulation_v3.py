@@ -423,18 +423,24 @@ def run_planted_shock_study(
 
 @dataclass
 class SBMPlantedEdge:
-    """An SBM with a planted asymmetric tie between two focals and a partner."""
+    """SBM with a planted BRIDGE tie (all weights 1). See
+    generate_sbm_with_planted_edge."""
     dataset: MultiplexTemporalDataset
     feat_set: NodeFeatureSet
-    focal_a_idx: int            # gets the extra ties (analog of USA)
-    focal_b_idx: int            # gets no extra ties (analog of China)
+    focal_a_idx: int
+    focal_b_idx: int
     focal_a_ccode: int
     focal_b_ccode: int
-    partner_idx: int            # the planted partner
+    partner_idx: int            # P: A's bridge to cluster C
     partner_ccode: int
-    planted_layer: str          # which layer holds the planted edges
-    n_planted_edges: int        # always 1 dyad since the 2026-11-27 fix
-    planted_weight: float = 1.0 # weight on the planted dyad (1.0 in null)
+    mirror_idx: int             # Q: B's bridge to cluster C
+    mirror_ccode: int
+    shared_idx: int             # S: tied to both A and B (control layer)
+    shared_ccode: int
+    planted_layer: str
+    control_layer: str
+    scenario: str               # "planted" (unique bridge) or "null" (redundant)
+    n_redundant: int
 
 
 def generate_sbm_with_planted_edge(
@@ -445,236 +451,304 @@ def generate_sbm_with_planted_edge(
     intra_block: float = 0.30,
     inter_block: float = 0.05,
     num_features: int = 4,
-    n_planted_edges: int = 12,
     null_scenario: bool = False,
+    n_redundant: int = 4,
     seed: int = SEED,
-    planted_weight: Optional[float] = None,
+    **_deprecated,
 ) -> SBMPlantedEdge:
-    """Build an SBM with two focal nodes and ONE planted focal-A tie.
+    """Binary structural plant (redesigned 2026-11-27 after audit).
 
-    Focal A is node 0 (block 0). Focal B is node 1 (block 1). The planted
-    partner is the first block-2 node. Layer 0 gets a single undirected
-    dyad A-partner (both directions) in every year.
-
-    Fix 2026-11-27. The old version appended `n_planted_edges` duplicate
-    copies of the dyad, and the recovery step then removed the partner's
-    FIRST k edge columns, which were original SBM edges, not the planted
-    ones. Now:
-      planted: the dyad carries weight `planted_weight` (default =
-               n_planted_edges, i.e. the same total weight the 12
-               duplicates had under scatter-add aggregation).
-      null:    the SAME dyad is present with weight 1, an ordinary tie.
-    Recovery toggles exactly that dyad off. The two conditions differ only
-    in the planted tie's strength, so the null rank is the rank of an
-    ordinary tie among focal A's ties.
+    Every weight is 1, as in the empirical layers. In the planted layer
+    (layer 0), every year:
+      * A = node 0 (block 0), B = node 1 (block 1); cluster C = block 2.
+      * Within-block-2 ties are dropped, then P (first block-2 node) and
+        Q (second) are tied to every other block-2 node: C is a star
+        around P and Q with low-degree leaves.
+      * All layer-0 ties between C and blocks 0/1 are removed, then A-P and
+        B-Q are added: P is A's ONLY bridge into C, Q is B's only bridge.
+      * planted: as above, so removing A-P cuts A's 2-hop access to C.
+      * null:    A (and B) are additionally tied to `n_redundant` other
+        C nodes, each also made a hub of C, so A-P is one of several
+        routes into C (2-hop reach loss of A-P = 0) and should be ordinary.
+    In the control layer (layer 1), S (third block-2 node) is tied to both
+    A and B: toggling A-S and B-S should give wedges of opposite sign and
+    similar size (a symmetry check, reported but not gated).
+    The old weight-12 plant was dropped: it tested the encoder's response
+    to edge weight, which the binary empirical layers never exercise.
     """
     rep = generate_sbm_with_features(
         num_nodes=num_nodes, num_years=num_years, num_layers=num_layers,
         num_blocks=num_blocks, intra_block=intra_block, inter_block=inter_block,
         num_features=num_features, seed=seed,
     )
-    # Reassign idx_to_ccode so focal A = USA (2), focal B = China (710)
-    # Make planted partner stand out via its ccode for downstream sweeps.
-    focal_a_idx, focal_b_idx = 0, 1
-    block2_indices = [
-        i for i in range(num_nodes)
-        if rep.block_assignment[i] == (num_blocks - 1)
-    ]
-    partner_idx = int(block2_indices[0])
+    rng = np.random.default_rng(seed + 10_000)
+    A, B = 0, 1
+    block2 = [i for i in range(num_nodes) if rep.block_assignment[i] == (num_blocks - 1)]
+    P, Q, S = int(block2[0]), int(block2[1]), int(block2[2])
+    C = [c for c in block2 if c not in (P, Q, S)]
+    redundant_a = [int(x) for x in rng.choice(C, size=min(n_redundant, len(C)), replace=False)]
+    redundant_b = [int(x) for x in rng.choice(C, size=min(n_redundant, len(C)), replace=False)]
 
     new_idx_to_ccode = {i: 1000 + i for i in range(num_nodes)}
-    new_idx_to_ccode[focal_a_idx] = 2     # USA
-    new_idx_to_ccode[focal_b_idx] = 710   # China
+    new_idx_to_ccode[A] = 2
+    new_idx_to_ccode[B] = 710
     new_ccode_to_idx = {cc: idx for idx, cc in new_idx_to_ccode.items()}
+    layer_names = rep.dataset.layer_names
+    planted_layer, control_layer = layer_names[0], layer_names[1 % len(layer_names)]
 
-    # Rebuild dataset with new ccode mapping (snapshots themselves are
-    # ccode-agnostic; only the dataset-level dicts change)
+    def _rebuild(ei, ew, drop_pairs, add_pairs):
+        dyads = set()
+        if ei.numel() > 0:
+            for a, b in zip(ei[0].tolist(), ei[1].tolist()):
+                if a != b:
+                    dyads.add((min(a, b), max(a, b)))
+        dyads -= {(min(a, b), max(a, b)) for a, b in drop_pairs}
+        dyads |= {(min(a, b), max(a, b)) for a, b in add_pairs if a != b}
+        d = sorted(dyads)
+        if not d:
+            return torch.zeros(2, 0, dtype=torch.long), torch.zeros(0)
+        src = [a for a, b in d] + [b for a, b in d]
+        tgt = [b for a, b in d] + [a for a, b in d]
+        return torch.tensor([src, tgt], dtype=torch.long), torch.ones(len(src))
+
+    for year in rep.dataset.years:
+        snap = rep.dataset.snapshots[year]
+        # C becomes a star around P and Q: drop all within-block-2 ties so
+        # leaves have low degree. Without this, GCN normalisation
+        # (1/sqrt(d_A d_P)) makes a tie to a dense-cluster hub one of A's
+        # LEAST influential ties (checked with receptive_field_ground_truth).
+        # Also drop every layer-0 tie between C and the other blocks, so in
+        # the planted layer C is reachable ONLY through P (for A) and Q (B).
+        others = [i for i in range(num_nodes) if i not in block2]
+        drop = ([(o, c) for o in others for c in block2]
+                + [(c1, c2) for i, c1 in enumerate(block2) for c2 in block2[i + 1:]])
+        add = [(P, c) for c in block2] + [(Q, c) for c in block2] + [(A, P), (B, Q)]
+        if null_scenario:
+            # Redundant routes: each redundant partner is itself a hub of C,
+            # so removing A-P leaves A's 2-hop reach into C intact.
+            hubs = sorted(set(redundant_a) | set(redundant_b))
+            add += [(h, c) for h in hubs for c in block2]
+            add += [(A, h) for h in redundant_a] + [(B, h) for h in redundant_b]
+        ei, ew = _rebuild(snap.edge_indices[planted_layer], snap.edge_weights[planted_layer], drop, add)
+        snap.edge_indices[planted_layer], snap.edge_weights[planted_layer] = ei, ew
+        ei, ew = _rebuild(snap.edge_indices[control_layer], snap.edge_weights[control_layer],
+                          [], [(A, S), (B, S)])
+        snap.edge_indices[control_layer], snap.edge_weights[control_layer] = ei, ew
+
     dataset = MultiplexTemporalDataset(
-        years=rep.dataset.years,
-        num_nodes=rep.dataset.num_nodes,
-        layer_names=rep.dataset.layer_names,
-        ccode_to_idx=new_ccode_to_idx,
-        idx_to_ccode=new_idx_to_ccode,
+        years=rep.dataset.years, num_nodes=num_nodes, layer_names=layer_names,
+        ccode_to_idx=new_ccode_to_idx, idx_to_ccode=new_idx_to_ccode,
         snapshots=rep.dataset.snapshots,
         nodes_df=pd.DataFrame({
             "ccode": [new_idx_to_ccode[i] for i in range(num_nodes)],
             "block": [rep.block_assignment[i] for i in range(num_nodes)],
         }),
     )
-    planted_layer = rep.dataset.layer_names[0]
-
-    w = 1.0 if null_scenario else float(
-        planted_weight if planted_weight is not None else n_planted_edges
-    )
-    for year in dataset.years:
-        snap = dataset.snapshots[year]
-        ei = snap.edge_indices[planted_layer]
-        ew = snap.edge_weights[planted_layer]
-        if ei.numel() > 0:
-            hit = (((ei[0] == focal_a_idx) & (ei[1] == partner_idx))
-                   | ((ei[0] == partner_idx) & (ei[1] == focal_a_idx)))
-            ei, ew = ei[:, ~hit], ew[~hit]
-        new_e = torch.tensor([[focal_a_idx, partner_idx],
-                              [partner_idx, focal_a_idx]], dtype=torch.long)
-        new_w = torch.full((2,), w)
-        snap.edge_indices[planted_layer] = torch.cat([ei, new_e], dim=1) if ei.numel() > 0 else new_e
-        snap.edge_weights[planted_layer] = torch.cat([ew, new_w]) if ew.numel() > 0 else new_w
-
     return SBMPlantedEdge(
-        dataset=dataset,
-        feat_set=rep.feat_set,
-        focal_a_idx=focal_a_idx,
-        focal_b_idx=focal_b_idx,
-        focal_a_ccode=2,
-        focal_b_ccode=710,
-        partner_idx=partner_idx,
-        partner_ccode=new_idx_to_ccode[partner_idx],
-        planted_layer=planted_layer,
-        n_planted_edges=1,
-        planted_weight=w,
+        dataset=dataset, feat_set=rep.feat_set,
+        focal_a_idx=A, focal_b_idx=B, focal_a_ccode=2, focal_b_ccode=710,
+        partner_idx=P, partner_ccode=new_idx_to_ccode[P],
+        mirror_idx=Q, mirror_ccode=new_idx_to_ccode[Q],
+        shared_idx=S, shared_ccode=new_idx_to_ccode[S],
+        planted_layer=planted_layer, control_layer=control_layer,
+        scenario="null" if null_scenario else "planted",
+        n_redundant=n_redundant if null_scenario else 0,
     )
+
+
+def receptive_field_ground_truth(
+    snap: MultiplexSnapshot, num_nodes: int, focal: int,
+    ties: List[Tuple[str, int]],
+) -> Dict[Tuple[str, int], float]:
+    """Model-free importance of each of `focal`'s ties.
+
+    M = I + sum_l D_l^-1/2 A_l D_l^-1/2 (one term per layer, like the
+    R-GCN's per-relation normalised aggregation). Two message-passing
+    layers reach row `focal` of M and M^2. Importance of tie (layer,
+    partner) = L1 change in those two rows when the tie is removed.
+    """
+    def _norm_adj(ei, n):
+        a = np.zeros((n, n))
+        if ei.numel() > 0:
+            a[ei[0].numpy(), ei[1].numpy()] = 1.0
+        a = np.maximum(a, a.T)
+        np.fill_diagonal(a, 0.0)
+        d = a.sum(1)
+        dinv = np.where(d > 0, 1.0 / np.sqrt(np.maximum(d, 1e-12)), 0.0)
+        return dinv[:, None] * a * dinv[None, :]
+
+    base = {ln: _norm_adj(ei, num_nodes) for ln, ei in snap.edge_indices.items()
+            if snap.layer_mask.get(ln, False)}
+
+    def _rows(mats):
+        M = np.eye(num_nodes) + sum(mats.values())
+        return M[focal], (M @ M)[focal]
+
+    r1, r2 = _rows(base)
+    out = {}
+    for ln, j in ties:
+        ei = snap.edge_indices[ln]
+        keep = ~(((ei[0] == focal) & (ei[1] == j)) | ((ei[0] == j) & (ei[1] == focal)))
+        mats = dict(base)
+        mats[ln] = _norm_adj(ei[:, keep], num_nodes)
+        q1, q2 = _rows(mats)
+        out[(ln, j)] = float(np.abs(q1 - r1).sum() + np.abs(q2 - r2).sum())
+    return out
+
+
+def reach_ground_truth(
+    snap: MultiplexSnapshot, num_nodes: int, focal: int,
+    ties: List[Tuple[str, int]],
+) -> Dict[Tuple[str, int], float]:
+    """Structural importance: number of nodes that drop out of `focal`'s
+    2-hop neighbourhood in that layer when the tie is removed. This is
+    the 'unique access' notion the bridge plant is built to satisfy (G0).
+    The L1 receptive-field score above is reported alongside it; it is
+    dominated by degree (sparse-layer ties score highest) and so ranks a
+    bridge to a hub low.
+    """
+    def _two_hop(ei):
+        nb = {}
+        for a, b in zip(ei[0].tolist(), ei[1].tolist()):
+            if a != b:
+                nb.setdefault(a, set()).add(b)
+                nb.setdefault(b, set()).add(a)
+        one = nb.get(focal, set())
+        two = set(one)
+        for j in one:
+            two |= nb.get(j, set())
+        two.discard(focal)
+        return two
+
+    out = {}
+    for ln, j in ties:
+        ei = snap.edge_indices[ln]
+        keep = ~(((ei[0] == focal) & (ei[1] == j)) | ((ei[0] == j) & (ei[1] == focal)))
+        out[(ln, j)] = float(len(_two_hop(ei)) - len(_two_hop(ei[:, keep])))
+    return out
 
 
 @dataclass
 class PlantedEdgeRecoveryResult:
     replicate_id: int
     scenario: str
-    focal_a_ccode: int
-    focal_b_ccode: int
-    partner_ccode: int
-    planted_layer: str
-    # Recovery diagnostics from the multi_focal_edge_sweep
-    rank_in_wedge_centroid: int   # 1 = top, lower is better
-    rank_in_wedge_cosine: int
-    wedge_centroid_top: float     # value of the top wedge for comparison
-    wedge_centroid_planted: float # value of the planted partner's wedge
-    n_candidates: int             # how many of focal A's ties were ranked
-    rank_by_delta_a: int = 0      # rank by |delta_A| alone (no wedge)
-    planted_weight: float = 1.0
+    n_candidates: int             # number of focal A's ties ranked
+    rank_move: int                # rank of A-P by ||dz_A|| (headline)
+    rank_centroid: int            # rank of A-P by |delta centroid_A| (paper metric)
+    rank_wedge: int               # rank of A-P by |wedge A-B| on centroid
+    rank_cosine: int              # rank of A-P by |delta mean_cosine_A|
+    rank_gt: int                  # rank of A-P by 2-hop reach loss (G0 design check)
+    rank_gt_rf: int               # rank of A-P by L1 receptive-field change
+    spearman_move_gt: float       # Spearman(||dz_A||, reach loss) over A's ties
+    spearman_move_gt_rf: float    # Spearman(||dz_A||, L1 receptive-field change)
+    mirror_rank_move: int         # rank of B-Q among B's ties by ||dz_B||
+    mirror_sign_flip: int         # 1 if wedge(A-P) and wedge(B-Q) have opposite signs
+    shared_wedge_ratio: float     # |wedge(A-S) + wedge(B-S)| / (|..|+|..|); ~0 = symmetric
 
 
 def run_planted_edge_replicate(
     replicate_id: int,
-    scenario: str,             # "planted" or "null"
-    n_planted_edges: int = 12,
+    scenario: str,
     seed: int = SEED,
     num_epochs: int = 50,
-    symmetric_n_edges: int = 5,   # unused since the 2026-11-27 fix; kept for API
-    planted_weight: Optional[float] = None,
+    n_redundant: int = 4,
+    **_deprecated,
 ) -> PlantedEdgeRecoveryResult:
-    """One SBM replicate. Trains the R-GCN, removes each of focal A's ties
-    one at a time (dyad toggle), and reports where the planted A-partner
-    tie ranks among them by |wedge| (delta_A - delta_B) and by |delta_A|.
-    """
-    from gnn_forecast.edge_intervention import (
-        multi_focal_edge_sweep, pairwise_wedges,
-    )
-    rep = generate_sbm_with_planted_edge(
-        n_planted_edges=n_planted_edges,
-        null_scenario=(scenario == "null"),
-        seed=seed,
-        planted_weight=planted_weight,
-    )
+    """One replicate: build the SBM, train the R-GCN, remove each of A's
+    and B's ties one at a time (dyad toggles at the last year), and rank
+    the planted bridge."""
+    from scipy.stats import spearmanr
+    from gnn_forecast.edge_intervention import multi_focal_edge_sweep, pairwise_wedges
+
+    rep = generate_sbm_with_planted_edge(null_scenario=(scenario == "null"),
+                                         n_redundant=n_redundant, seed=seed)
     encoder = train_sbm_encoder(rep, num_epochs=num_epochs)
-
+    year = rep.dataset.years[-1]
     long_df = multi_focal_edge_sweep(
-        encoder=encoder,
-        dataset=rep.dataset,
-        feat_set=rep.feat_set,
+        encoder=encoder, dataset=rep.dataset, feat_set=rep.feat_set,
         focal_ccodes=[rep.focal_a_ccode, rep.focal_b_ccode],
-        toggle_focal_ccodes=[rep.focal_a_ccode],
-        operations=["remove"],
-        focal_year=rep.dataset.years[-1],
-        mode="dyad",
-        seed=seed,
-        progress_every=10_000,  # quiet
+        operations=["remove"], focal_year=year, mode="dyad", seed=seed,
+        progress_every=10_000,
     )
 
-    def _rank(metric: str) -> tuple[int, float, float, int]:
-        wedges = pairwise_wedges(long_df, metric=metric)
-        sub = wedges[
-            (wedges["toggle_focal_ccode"] == rep.focal_a_ccode)
-            & (wedges["focal_a_ccode"] == rep.focal_a_ccode)
-            & (wedges["focal_b_ccode"] == rep.focal_b_ccode)
-            & (wedges["operation"] == "remove")
-        ].copy()
-        sub["abs_wedge"] = sub["wedge"].abs()
-        sub = sub.sort_values("abs_wedge", ascending=False, kind="mergesort").reset_index(drop=True)
-        match = sub[
-            (sub["partner_ccode"] == rep.partner_ccode)
-            & (sub["layer_name"] == rep.planted_layer)
-        ]
-        if match.empty:
-            raise RuntimeError("planted dyad missing from sweep; planting failed")
-        return (int(match.index[0]) + 1, float(sub.iloc[0]["wedge"]),
-                float(match.iloc[0]["wedge"]), len(sub))
+    def _rank(df, col, partner, layer):
+        """Pessimistic rank: 1 + number of ties scoring strictly higher,
+        plus ties scoring equal (so a zero-tie in an all-zero column is
+        ranked last, not first)."""
+        k = df[col].abs().to_numpy()
+        m = ((df["partner_ccode"] == partner) & (df["layer_name"] == layer)).to_numpy()
+        if not m.any():
+            raise RuntimeError(f"tie {partner}/{layer} missing from sweep; planting failed")
+        v = k[np.flatnonzero(m)[0]]
+        return int((k >= v).sum())
 
-    rank_centroid, top_c, planted_c, n_c = _rank("delta_centroid")
-    rank_cosine, _, _, _ = _rank("delta_cosine")
+    A, B = rep.focal_a_ccode, rep.focal_b_ccode
+    own_a = long_df[(long_df["toggle_focal_ccode"] == A) & (long_df["focal_ccode"] == A)]
+    own_b = long_df[(long_df["toggle_focal_ccode"] == B) & (long_df["focal_ccode"] == B)]
+    w = pairwise_wedges(long_df, metric="delta_centroid")
+    w = w[(w["focal_a_ccode"] == A) & (w["focal_b_ccode"] == B)]
+    w_a = w[w["toggle_focal_ccode"] == A]
 
-    own = long_df[(long_df["focal_ccode"] == rep.focal_a_ccode)].copy()
-    own["abs_d"] = own["delta_centroid"].abs()
-    own = own.sort_values("abs_d", ascending=False, kind="mergesort").reset_index(drop=True)
-    m = own[(own["partner_ccode"] == rep.partner_ccode)
-            & (own["layer_name"] == rep.planted_layer)]
-    rank_own = int(m.index[0]) + 1
+    tie_keys = [(ln, rep.dataset.ccode_to_idx[pc]) for ln, pc in
+                zip(own_a["layer_name"], own_a["partner_ccode"])]
+    snap = rep.dataset.snapshots[year]
+    gt = reach_ground_truth(snap, rep.dataset.num_nodes, rep.focal_a_idx, tie_keys)
+    gt_rf = receptive_field_ground_truth(snap, rep.dataset.num_nodes, rep.focal_a_idx, tie_keys)
+    own_a = own_a.assign(gt=[gt[k] for k in tie_keys], gt_rf=[gt_rf[k] for k in tie_keys])
 
+    def _rho(col):
+        if len(own_a) < 3 or own_a[col].nunique() < 2:
+            return float("nan")
+        return float(spearmanr(own_a["delta_emb_norm"], own_a[col]).statistic)
+    rho, rho_rf = _rho("gt"), _rho("gt_rf")
+
+    def _wedge(tf, partner, layer):
+        r = w[(w["toggle_focal_ccode"] == tf) & (w["partner_ccode"] == partner)
+              & (w["layer_name"] == layer)]
+        return float(r["wedge"].iloc[0]) if len(r) else float("nan")
+
+    w_ap = _wedge(A, rep.partner_ccode, rep.planted_layer)
+    w_bq = _wedge(B, rep.mirror_ccode, rep.planted_layer)
+    w_as = _wedge(A, rep.shared_ccode, rep.control_layer)
+    w_bs = _wedge(B, rep.shared_ccode, rep.control_layer)
+    denom = abs(w_as) + abs(w_bs)
     return PlantedEdgeRecoveryResult(
-        replicate_id=replicate_id,
-        scenario=scenario,
-        focal_a_ccode=rep.focal_a_ccode,
-        focal_b_ccode=rep.focal_b_ccode,
-        partner_ccode=rep.partner_ccode,
-        planted_layer=rep.planted_layer,
-        rank_in_wedge_centroid=rank_centroid,
-        rank_in_wedge_cosine=rank_cosine,
-        wedge_centroid_top=top_c,
-        wedge_centroid_planted=planted_c,
-        n_candidates=n_c,
-        rank_by_delta_a=rank_own,
-        planted_weight=rep.planted_weight,
+        replicate_id=replicate_id, scenario=scenario, n_candidates=len(own_a),
+        rank_move=_rank(own_a, "delta_emb_norm", rep.partner_ccode, rep.planted_layer),
+        rank_centroid=_rank(own_a, "delta_centroid", rep.partner_ccode, rep.planted_layer),
+        rank_wedge=_rank(w_a, "wedge", rep.partner_ccode, rep.planted_layer),
+        rank_cosine=_rank(own_a, "delta_cosine", rep.partner_ccode, rep.planted_layer),
+        rank_gt=_rank(own_a, "gt", rep.partner_ccode, rep.planted_layer),
+        rank_gt_rf=_rank(own_a, "gt_rf", rep.partner_ccode, rep.planted_layer),
+        spearman_move_gt=rho,
+        spearman_move_gt_rf=rho_rf,
+        mirror_rank_move=_rank(own_b, "delta_emb_norm", rep.mirror_ccode, rep.planted_layer),
+        mirror_sign_flip=int(np.sign(w_ap) != np.sign(w_bq) and w_ap != 0 and w_bq != 0),
+        shared_wedge_ratio=float(abs(w_as + w_bs) / denom) if denom > 0 else float("nan"),
     )
 
 
 def run_planted_edge_study(
-    n_replicates: int = 10,
-    n_planted_edges: int = 12,
+    n_replicates: int = 30,
     base_seed: int = SEED,
     num_epochs: int = 50,
-    symmetric_n_edges: int = 5,
-    planted_weight: Optional[float] = None,
+    n_redundant: int = 4,
+    **_deprecated,
 ) -> pd.DataFrame:
-    """Run n_replicates each of planted and null. Returns long-form
-    DataFrame ready for top-K recovery aggregation."""
+    """n_replicates each of planted and null; one row per replicate."""
     rows = []
     for r in range(n_replicates):
         for scenario in ("planted", "null"):
-            res = run_planted_edge_replicate(
-                replicate_id=r,
-                scenario=scenario,
-                n_planted_edges=n_planted_edges,
-                seed=base_seed + r,
-                num_epochs=num_epochs,
-                symmetric_n_edges=symmetric_n_edges,
-                planted_weight=planted_weight,
-            )
-            rows.append({
-                "replicate_id": res.replicate_id,
-                "scenario": res.scenario,
-                "rank_centroid": res.rank_in_wedge_centroid,
-                "rank_cosine": res.rank_in_wedge_cosine,
-                "wedge_top_centroid": res.wedge_centroid_top,
-                "wedge_planted_centroid": res.wedge_centroid_planted,
-                "n_candidates": res.n_candidates,
-                "rank_by_delta_a": res.rank_by_delta_a,
-                "planted_weight": res.planted_weight,
-                "in_top_10_centroid": int(res.rank_in_wedge_centroid <= 10),
-                "in_top_10_cosine": int(res.rank_in_wedge_cosine <= 10),
-                "in_top_3_centroid": int(res.rank_in_wedge_centroid <= 3),
-                "rank_pct_centroid": res.rank_in_wedge_centroid / max(res.n_candidates, 1),
-            })
-            print(f"  rep {r:2d} {scenario:>7s}: rank_centroid="
-                  f"{res.rank_in_wedge_centroid:>4d}/{res.n_candidates}, "
-                  f"rank_cosine={res.rank_in_wedge_cosine:>4d}, "
-                  f"top_in_10_c={int(res.rank_in_wedge_centroid <= 10)}")
+            res = run_planted_edge_replicate(r, scenario, seed=base_seed + r,
+                                             num_epochs=num_epochs, n_redundant=n_redundant)
+            row = dict(res.__dict__)
+            n = max(res.n_candidates, 1)
+            row["rank_pct_move"] = (res.rank_move - 0.5) / n
+            row["rank_pct_centroid"] = (res.rank_centroid - 0.5) / n
+            row["in_top_3_move"] = int(res.rank_move <= 3)
+            row["in_top_3_centroid"] = int(res.rank_centroid <= 3)
+            rows.append(row)
+            print(f"  rep {r:2d} {scenario:>7s}: move rank {res.rank_move}/{res.n_candidates}, "
+                  f"centroid rank {res.rank_centroid}, reach-GT rank {res.rank_gt}, "
+                  f"RF-GT rank {res.rank_gt_rf}, rho(move,RF)={res.spearman_move_gt_rf:+.2f}")
     return pd.DataFrame(rows)

@@ -41,6 +41,19 @@ SEED = 123
 np.random.seed(SEED)
 
 DPI = 200
+LAST_OBS_YEAR = 2016   # overwritten from --last-obs-year in main()
+
+CCODE_NAMES = {2: "USA", 20: "Canada", 200: "UK", 220: "France", 255: "Germany",
+               365: "Russia", 370: "Belarus", 710: "China", 740: "Japan",
+               750: "India", 830: "Singapore", 900: "Australia"}
+
+
+def _name(cc) -> str:
+    try:
+        cc = int(cc)
+    except (TypeError, ValueError):
+        return str(cc)
+    return CCODE_NAMES.get(cc, str(cc))
 
 
 # ---------------------------------------------------------------
@@ -49,7 +62,8 @@ DPI = 200
 
 def _save(fig, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
+    if fig.get_layout_engine() is None:
+        fig.tight_layout()
     fig.savefig(out_path, dpi=DPI, bbox_inches="tight")
     plt.close(fig)
     print(f"  wrote {out_path}")
@@ -76,14 +90,14 @@ def fig_diagnostic_training(outputs_dir: Path, figures_dir: Path) -> None:
     summary_path = outputs_dir / "diagnostic_v3" / "diagnostic_v3_summary.csv"
     if not summary_path.exists():
         print(f"  skip diagnostic_training: {summary_path} not found")
-        return
+        return False
     summary = pd.read_csv(summary_path).iloc[0]
     # Pull histories from results.pt
     import torch
     res_path = outputs_dir / "diagnostic_v3" / "diagnostic_v3_results.pt"
     if not res_path.exists():
         print(f"  skip diagnostic_training: {res_path} not found")
-        return
+        return False
     payload = torch.load(res_path, map_location="cpu", weights_only=False)
     res = payload["result"]
     epochs = list(range(1, len(res.loss_history) + 1))
@@ -111,7 +125,7 @@ def fig_planted_feature_recovery(outputs_dir: Path, figures_dir: Path) -> None:
     path = outputs_dir / "regime_shock_simulation" / "recovery_summary.csv"
     if not path.exists():
         print(f"  skip planted_feature_recovery: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
     # Strip any leading/trailing whitespace from scenario column (defensive)
     df["scenario"] = df["scenario"].astype(str).str.strip()
@@ -125,7 +139,7 @@ def fig_planted_feature_recovery(outputs_dir: Path, figures_dir: Path) -> None:
             print(f"  skip planted_feature_recovery: no rows for scenario={scenario!r} "
                   f"(have {df['scenario'].unique().tolist()})")
             plt.close(fig)
-            return
+            return False
         row = sub.iloc[0]
         vals = [row[f"mean_{h}_displacement"] for h in hops]
         ax.bar(x + (i - 0.5) * width, vals, width,
@@ -141,22 +155,29 @@ def fig_planted_feature_recovery(outputs_dir: Path, figures_dir: Path) -> None:
     _save(fig, figures_dir / "fig_planted_feature_recovery.png")
 
 
-def fig_planted_edge_recovery(outputs_dir: Path, figures_dir: Path) -> None:
-    """Wedge-rank distribution for planted vs null."""
+def fig_planted_edge_recovery(outputs_dir: Path, figures_dir: Path):
+    """Rank percentile of the planted bridge (by ||dz_A||), planted vs null."""
     path = outputs_dir / "regime_shock_simulation" / "edge_recovery_per_replicate.csv"
     if not path.exists():
         print(f"  skip planted_edge_recovery: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
+    col = "rank_pct_move" if "rank_pct_move" in df.columns else "rank_centroid"
     fig, ax = plt.subplots(figsize=(8, 4.5))
+    parts = []
     for scenario, color in [("planted", "C2"), ("null", "C3")]:
         sub = df[df["scenario"] == scenario]
-        ax.hist(sub["rank_centroid"], bins=20, alpha=0.6, label=scenario, color=color)
-    ax.set_xlabel("Rank of planted edge in wedge-magnitude ordering")
+        ax.hist(sub[col], bins=np.linspace(0, 1, 11) if col == "rank_pct_move" else 20,
+                alpha=0.6, label=f"{scenario} (n={len(sub)})", color=color)
+        if "in_top_3_move" in sub.columns:
+            parts.append(f"{scenario} top-3 {sub['in_top_3_move'].mean():.0%}")
+    ax.set_xlabel("Rank percentile of planted tie\n(0 = most influential)"
+                  if col == "rank_pct_move" else "Rank of planted tie")
     ax.set_ylabel("Replicate count")
-    ax.set_title("Planted-edge SBM recovery: planted ranks at top, null is uniform")
+    ax.set_title("Planted-bridge recovery: " + ", ".join(parts))
     ax.legend(loc="upper right")
     _save(fig, figures_dir / "fig_planted_edge_recovery.png")
+    return True
 
 
 def fig_regime_shock_cascade(outputs_dir: Path, figures_dir: Path) -> None:
@@ -164,7 +185,7 @@ def fig_regime_shock_cascade(outputs_dir: Path, figures_dir: Path) -> None:
     path = outputs_dir / "regime_shock" / "regime_shock_summary.csv"
     if not path.exists():
         print(f"  skip regime_shock_cascade: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
     fig, axes = plt.subplots(2, 4, figsize=(15, 7), sharey=True)
     hops = ["hop_0", "hop_1", "hop_2", "hop_3plus"]
@@ -173,7 +194,7 @@ def fig_regime_shock_cascade(outputs_dir: Path, figures_dir: Path) -> None:
         vals = [row[f"{h}_displacement"] for h in hops]
         ax.bar(hop_labels, vals, color="C0")
         ax.set_title(_two_line(row["scenario"]), fontsize=10)
-        ax.set_ylabel("displacement")
+        ax.set_ylabel("Displacement")
     fig.suptitle("Regime-shock cascades: per-hop embedding displacement, 4 focals × {Polity, CINC}")
     _save(fig, figures_dir / "fig_regime_shock_cascade.png")
 
@@ -183,8 +204,9 @@ def fig_top_wedge_edges(outputs_dir: Path, figures_dir: Path) -> None:
     path = outputs_dir / "multi_focal_edge" / "top_k_wedges.csv"
     if not path.exists():
         print(f"  skip top_wedge_edges: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
+    df = df[df["focal_a_ccode"] < df["focal_b_ccode"]]
     pairs = df.groupby(["focal_a_ccode", "focal_b_ccode"]).size().reset_index(name="n")
     n_pairs = min(4, len(pairs))
     fig, axes = plt.subplots(2, 2, figsize=(13, 9))
@@ -195,42 +217,56 @@ def fig_top_wedge_edges(outputs_dir: Path, figures_dir: Path) -> None:
         # Dyad-mode sweeps (2026-11-27) carry the toggled focal; label the
         # tie as focal-partner so the bar names the actual edge changed.
         if "toggle_focal_ccode" in sub.columns and (sub["toggle_focal_ccode"] >= 0).any():
-            tie = sub["toggle_focal_ccode"].astype(int).astype(str) + "-" + sub["partner_ccode"].astype(str)
+            tie = sub["toggle_focal_ccode"].map(_name) + "-" + sub["partner_ccode"].map(_name)
         else:
-            tie = sub["partner_ccode"].astype(str)
+            tie = sub["partner_ccode"].map(_name)
         sub["label"] = tie + "/" + sub["layer_name"] + "/" + sub["operation"]
         sub = sub.iloc[::-1]  # so top is at top
         ax.barh(sub["label"], sub["wedge"],
                 color=["C0" if w >= 0 else "C3" for w in sub["wedge"]])
         ax.axvline(0, color="black", lw=0.5)
-        ax.set_title(f"{int(p['focal_a_ccode'])} vs {int(p['focal_b_ccode'])}",
+        ax.set_xlabel("Wedge (change in A minus change in B)")
+        ax.set_title(f"{_name(p['focal_a_ccode'])} vs {_name(p['focal_b_ccode'])}",
                      fontsize=10)
         ax.tick_params(axis="y", labelsize=7)
     fig.suptitle("Top-15 absolute wedge edges per focal pair (centroid metric)")
     _save(fig, figures_dir / "fig_top_wedge_edges.png")
 
 
-def fig_layer_wedge_heatmap(outputs_dir: Path, figures_dir: Path) -> None:
-    """Mean wedge by (layer, operation) per focal pair."""
+def fig_layer_wedge_heatmap(outputs_dir: Path, figures_dir: Path):
+    """Mean wedge by (layer, operation) per focal pair (a < b), faceted by
+    whether the wedge's pair includes the toggled focal."""
     path = outputs_dir / "multi_focal_edge" / "wedges_centroid.csv"
     if not path.exists():
         print(f"  skip layer_wedge_heatmap: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
-    df["pair"] = (df["focal_a_ccode"].astype(str) + "→"
-                  + df["focal_b_ccode"].astype(str))
-    df["layer_op"] = df["layer_name"] + " (" + df["operation"] + ")"
-    piv = df.groupby(["pair", "layer_op"])["wedge"].mean().unstack()
-    fig, ax = plt.subplots(figsize=(11, 6))
-    im = ax.imshow(piv.values, aspect="auto", cmap="RdBu_r",
-                   vmin=-piv.abs().max().max(), vmax=piv.abs().max().max())
-    ax.set_xticks(range(len(piv.columns)))
-    ax.set_xticklabels([_two_line(c) for c in piv.columns], fontsize=8)
-    ax.set_yticks(range(len(piv.index)))
-    ax.set_yticklabels(piv.index, fontsize=8)
-    ax.set_title("Mean wedge by (layer, operation) per focal pair")
-    fig.colorbar(im, ax=ax, label="mean wedge (focal_a − focal_b)")
+    df = df[df["focal_a_ccode"] < df["focal_b_ccode"]].copy()
+    if "wedge_involves_endpoint" not in df.columns:
+        df["wedge_involves_endpoint"] = -1
+    df["pair"] = df["focal_a_ccode"].map(_name) + " vs " + df["focal_b_ccode"].map(_name)
+    short = {"defensive_alliances": "Def.\nalliance", "offensive_alliances": "Off.\nalliance"}
+    df["layer_op"] = (df["layer_name"].map(lambda x: short.get(x, x.upper()))
+                      + "\n(" + df["operation"] + ")")
+    classes = sorted(df["wedge_involves_endpoint"].unique())
+    vmax = df.groupby(["wedge_involves_endpoint", "pair", "layer_op"])["wedge"].mean().abs().max()
+    fig, axes = plt.subplots(1, len(classes), figsize=(8 * len(classes), 6), squeeze=False,
+                             layout="constrained")
+    labels = {1: "Pair includes toggled focal", 0: "Pair excludes toggled focal",
+              -1: "All wedges"}
+    for ax, cl in zip(axes[0], classes):
+        sub = df[df["wedge_involves_endpoint"] == cl]
+        piv = sub.groupby(["pair", "layer_op"])["wedge"].mean().unstack()
+        im = ax.imshow(piv.values, aspect="auto", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+        ax.set_xticks(range(len(piv.columns)))
+        ax.set_xticklabels(list(piv.columns), fontsize=7)
+        ax.set_yticks(range(len(piv.index)))
+        ax.set_yticklabels(piv.index, fontsize=8)
+        ax.set_title(f"{labels.get(int(cl), cl)} (n={len(sub)})")
+    fig.colorbar(im, ax=axes[0].tolist(), label="Mean wedge (A minus B)")
+    fig.suptitle("Mean wedge by layer and operation per focal pair")
     _save(fig, figures_dir / "fig_layer_wedge_heatmap.png")
+    return True
 
 
 def fig_focal_scatter_usa_chn(outputs_dir: Path, figures_dir: Path) -> None:
@@ -238,7 +274,7 @@ def fig_focal_scatter_usa_chn(outputs_dir: Path, figures_dir: Path) -> None:
     path = outputs_dir / "multi_focal_edge" / "sweep_long.csv"
     if not path.exists():
         print(f"  skip focal_scatter_usa_chn: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
     if "toggle_focal_ccode" not in df.columns:
         df["toggle_focal_ccode"] = -1
@@ -250,7 +286,7 @@ def fig_focal_scatter_usa_chn(outputs_dir: Path, figures_dir: Path) -> None:
     paired = usa.merge(chn, on=keys, validate="one_to_one")
     if paired.empty:
         print("  skip focal_scatter_usa_chn: no paired USA/CHN rows")
-        return
+        return False
     fig, ax = plt.subplots(figsize=(7, 7))
     sc = ax.scatter(paired["delta_USA"], paired["delta_CHN"], alpha=0.5,
                     c=paired["operation"].map({"add": "C0", "remove": "C3"}),
@@ -274,7 +310,7 @@ def fig_joint_interaction(outputs_dir: Path, figures_dir: Path) -> None:
     path = outputs_dir / "joint_intervention" / "joint_intervention_summary.csv"
     if not path.exists():
         print(f"  skip joint_interaction: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
     fig, ax = plt.subplots(figsize=(11, 5))
     x = np.arange(len(df))
@@ -296,25 +332,37 @@ def fig_joint_interaction(outputs_dir: Path, figures_dir: Path) -> None:
     _save(fig, figures_dir / "fig_joint_interaction.png")
 
 
-def fig_forecast_baseline(outputs_dir: Path, figures_dir: Path) -> None:
-    """2017-2040 baseline trajectories for the 4 focals."""
+def fig_forecast_baseline(outputs_dir: Path, figures_dir: Path):
+    """Baseline trajectories for the focals (GRU rollout after the last
+    observed year)."""
     path = outputs_dir / "forecast" / "baseline_trajectories.csv"
-    if not path.exists():
-        print(f"  skip forecast_baseline: {path} not found")
-        return
-    df = pd.read_csv(path)
+    cf_path = outputs_dir / "forecast" / "edge_scenario_trajectories.csv"
+    if path.exists():
+        df = pd.read_csv(path)
+    elif cf_path.exists():
+        cf = pd.read_csv(cf_path)
+        if "focal_centroid_dist_baseline" not in cf.columns:
+            print(f"  skip forecast_baseline: {cf_path} has no baseline column")
+            return False
+        df = (cf[["focal_name", "year", "focal_centroid_dist_baseline"]]
+              .drop_duplicates(["focal_name", "year"])
+              .rename(columns={"focal_centroid_dist_baseline": "focal_centroid_dist"}))
+    else:
+        print(f"  skip forecast_baseline: neither {path} nor {cf_path} found")
+        return False
     fig, ax = plt.subplots(figsize=(10, 5))
-    last_obs_year = 2016
     for fc, sub in df.groupby("focal_name"):
         sub = sub.sort_values("year")
         ax.plot(sub["year"], sub["focal_centroid_dist"], label=fc, lw=1.5)
-    ax.axvline(last_obs_year, color="grey", ls="--", lw=0.8,
-               label=f"end of observed data ({last_obs_year})")
+    ax.axvline(LAST_OBS_YEAR, color="grey", ls="--", lw=0.8,
+               label=f"End of observed data ({LAST_OBS_YEAR})")
     ax.set_xlabel("Year")
     ax.set_ylabel("Focal centroid distance")
-    ax.set_title("Baseline embedding trajectories, 1948-2040 (GRU rollout post-2016)")
+    ax.set_title(f"Baseline embedding trajectories, {int(df['year'].min())}-"
+                 f"{int(df['year'].max())} (GRU rollout after {LAST_OBS_YEAR})")
     ax.legend(loc="upper left")
     _save(fig, figures_dir / "fig_forecast_baseline.png")
+    return True
 
 
 def fig_layer_coverage(outputs_dir: Path, figures_dir: Path) -> None:
@@ -343,7 +391,7 @@ def fig_layer_coverage(outputs_dir: Path, figures_dir: Path) -> None:
             coverage_rows.append({"layer": ln, "year": int(y)})
     if not coverage_rows:
         print("  skip layer_coverage: no layer CSVs found in data/processed")
-        return
+        return False
     cov = pd.DataFrame(coverage_rows)
     pivot = (
         cov.assign(observed=1)
@@ -363,31 +411,31 @@ def fig_layer_coverage(outputs_dir: Path, figures_dir: Path) -> None:
     _save(fig, figures_dir / "fig_layer_coverage.png")
 
 
-def fig_recovery_distribution(outputs_dir: Path, figures_dir: Path) -> None:
-    """Two-panel side-by-side wedge-rank distribution: planted vs null.
-
-    Used in §5.2 to show that the planted-edge SBM produces a clean
-    rank distribution at the top while the null is uniform.
-    """
+def fig_recovery_distribution(outputs_dir: Path, figures_dir: Path):
+    """Two panels: rank of the planted bridge by ||dz_A||, planted vs null."""
     path = outputs_dir / "regime_shock_simulation" / "edge_recovery_per_replicate.csv"
     if not path.exists():
         print(f"  skip recovery_distribution: {path} not found")
-        return
+        return False
     df = pd.read_csv(path)
+    col = "rank_move" if "rank_move" in df.columns else "rank_centroid"
+    n_max = int(df["n_candidates"].max()) if "n_candidates" in df.columns else int(df[col].max())
+    bins = np.arange(0.5, n_max + 1.5, 1)
     fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True)
-    n_cands = int(df["n_candidates"].mean()) if "n_candidates" in df.columns else 174
-    bins = np.arange(0, n_cands + 10, 10)
     for ax, scenario, color in [(axes[0], "planted", "C2"), (axes[1], "null", "C3")]:
         sub = df[df["scenario"] == scenario]
-        ax.hist(sub["rank_centroid"], bins=bins, color=color, edgecolor="white")
-        ax.axvline(10, color="grey", ls="--", lw=0.7,
-                   label=f"top-10 cutoff ({(sub['rank_centroid'] <= 10).mean()*100:.0f}% of replicates)")
+        ax.hist(sub[col], bins=bins, color=color, edgecolor="white")
+        ax.axvline(3.5, color="grey", ls="--", lw=0.7,
+                   label=f"top-3 cutoff ({(sub[col] <= 3).mean():.0%} of {len(sub)} replicates)")
         ax.set_title(scenario)
-        ax.set_xlabel("Wedge-magnitude rank of planted edge")
+        ax.set_xlabel("Rank of planted tie among focal A's ties")
         ax.legend(loc="upper right", fontsize=8)
     axes[0].set_ylabel("Replicate count")
-    fig.suptitle("Planted-edge SBM recovery: planted clusters at the top, null is uniform")
+    fig.suptitle(f"Planted-bridge recovery by embedding movement "
+                 f"(median candidates {df['n_candidates'].median():.0f})"
+                 if "n_candidates" in df.columns else "Planted-bridge recovery")
     _save(fig, figures_dir / "fig_recovery_distribution.png")
+    return True
 
 
 def fig_edge_forecast_scenarios(outputs_dir: Path, figures_dir: Path) -> None:
@@ -396,7 +444,7 @@ def fig_edge_forecast_scenarios(outputs_dir: Path, figures_dir: Path) -> None:
     cf_path = outputs_dir / "forecast" / "edge_scenario_trajectories.csv"
     if not cf_path.exists():
         print(f"  skip edge_forecast_scenarios: missing {cf_path}")
-        return
+        return False
     cf = pd.read_csv(cf_path)
     if "focal_centroid_dist_baseline" in cf.columns:
         # Script 15 (2026-11-27) writes the paired baseline itself; the
@@ -408,7 +456,7 @@ def fig_edge_forecast_scenarios(outputs_dir: Path, figures_dir: Path) -> None:
         base = pd.read_csv(base_path)
     else:
         print(f"  skip edge_forecast_scenarios: missing {base_path}")
-        return
+        return False
     focals = sorted(cf["focal_name"].unique())
     n = len(focals)
     rows_n = (n + 1) // 2
@@ -421,11 +469,12 @@ def fig_edge_forecast_scenarios(outputs_dir: Path, figures_dir: Path) -> None:
             sub = sub.sort_values("year")
             ax.plot(sub["year"], sub["focal_centroid_dist"], "--", lw=1,
                     label=scen, alpha=0.85)
-        ax.axvline(2016, color="grey", ls=":", lw=0.6)
+        ax.axvline(LAST_OBS_YEAR, color="grey", ls=":", lw=0.6)
         ax.set_title(fc)
         ax.set_xlabel("Year"); ax.set_ylabel("Centroid distance")
         ax.legend(fontsize=7, loc="upper left")
-    fig.suptitle("Baseline vs edge-counterfactual trajectories (1948-2040)")
+    fig.suptitle(f"Baseline vs edge-counterfactual trajectories "
+                 f"({int(cf['year'].min())}-{int(cf['year'].max())})")
     _save(fig, figures_dir / "fig_edge_forecast_scenarios.png")
 
 
@@ -435,7 +484,7 @@ def fig_forecast_scenarios(outputs_dir: Path, figures_dir: Path) -> None:
     cf_path = outputs_dir / "forecast" / "scenario_trajectories.csv"
     if not (base_path.exists() and cf_path.exists()):
         print(f"  skip forecast_scenarios: missing {base_path} or {cf_path}")
-        return
+        return False
     base = pd.read_csv(base_path)
     cf = pd.read_csv(cf_path)
     focals = sorted(cf["focal_name"].unique())
@@ -447,7 +496,7 @@ def fig_forecast_scenarios(outputs_dir: Path, figures_dir: Path) -> None:
             sub = sub.sort_values("year")
             ax.plot(sub["year"], sub["focal_centroid_dist"], "--", lw=1,
                     label=scen, alpha=0.8)
-        ax.axvline(2016, color="grey", ls=":", lw=0.6)
+        ax.axvline(LAST_OBS_YEAR, color="grey", ls=":", lw=0.6)
         ax.set_title(fc)
         ax.set_xlabel("Year"); ax.set_ylabel("Centroid distance")
         ax.legend(fontsize=7, loc="upper left")
@@ -465,7 +514,7 @@ def fig_horizon_decay(outputs_dir: Path, figures_dir: Path) -> None:
     full_path = outputs_dir / "walk_forward" / "walk_forward_backtest.csv"
     if not summary_path.exists():
         print(f"  skip horizon_decay: {summary_path} not found")
-        return
+        return False
     summary = pd.read_csv(summary_path)
     full = pd.read_csv(full_path) if full_path.exists() else None
 
@@ -505,10 +554,10 @@ def fig_ame_vs_gnn(outputs_dir: Path, figures_dir: Path) -> None:
     align_path = outputs_dir / "ame_baseline" / "ame_vs_gnn_alignment.csv"
     if not align_path.exists():
         print(f"  skip ame_vs_gnn: {align_path} not found")
-        return
+        return False
     df = pd.read_csv(align_path)
     if df.empty:
-        print(f"  skip ame_vs_gnn: file is empty"); return
+        print(f"  skip ame_vs_gnn: file is empty"); return False
 
     # Layer order: alliance first (highest R²), then trade-cooperation, then sparse
     layer_order = ["defensive_alliances", "fta", "pta_services", "cu", "dca"]
@@ -551,8 +600,11 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--outputs-dir", default="outputs")
     ap.add_argument("--figures-dir", default="outputs/figures")
+    ap.add_argument("--last-obs-year", type=int, default=2016)
     args = ap.parse_args()
 
+    global LAST_OBS_YEAR
+    LAST_OBS_YEAR = args.last_obs_year
     outputs_dir = Path(args.outputs_dir)
     figures_dir = Path(args.figures_dir)
     figures_dir.mkdir(parents=True, exist_ok=True)
@@ -573,18 +625,22 @@ def main() -> None:
         # Archived (paper #2): fig_planted_feature_recovery, fig_regime_shock_cascade,
         # fig_joint_interaction, fig_forecast_scenarios
     ]
-    n_ok, n_fail = 0, 0
+    n_ok, n_skip, n_fail = 0, 0, 0
     import traceback
     for fn in figure_fns:
         try:
-            fn(outputs_dir, figures_dir)
-            n_ok += 1
+            made = fn(outputs_dir, figures_dir)
+            if made is False:
+                n_skip += 1
+            else:
+                n_ok += 1
         except Exception as e:
             n_fail += 1
             print(f"  ERROR in {fn.__name__}: {e}")
             traceback.print_exc(limit=2)
 
-    print(f"\nDone. {n_ok} figures generated, {n_fail} errored.")
+    print(f"\nDone. {n_ok} figures generated, {n_skip} skipped (missing inputs), "
+          f"{n_fail} errored.")
 
 
 if __name__ == "__main__":

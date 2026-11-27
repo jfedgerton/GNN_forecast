@@ -44,10 +44,8 @@ SEED = 123
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def main() -> None:
@@ -93,6 +91,7 @@ def main() -> None:
 
     dataset = build_sparse_dataset(
         cow_filtered, year_range=(args.start_year, args.end_year),
+        cow_set=cow_set,
     )
     print(f"Dataset: {len(dataset.years)} years, {dataset.num_nodes} nodes, "
           f"layers={dataset.layer_names}")
@@ -140,17 +139,22 @@ def main() -> None:
         wedges.to_csv(wedge_path, index=False)
         print(f"Wrote {wedge_path} ({len(wedges)} rows)")
 
-    # Top-K wedges per focal pair (centroid metric for headline)
+    # Top-K wedges per unordered focal pair (a < b), reported separately for
+    # (operation x whether a focal is an endpoint of the toggled tie), so
+    # direct self-toggles do not crowd out bystander effects and adds do
+    # not crowd out removes (2026-11-27 audit).
     wedges_centroid = pairwise_wedges(long_df, metric="delta_centroid")
+    wedges_centroid = wedges_centroid[
+        wedges_centroid["focal_a_ccode"] < wedges_centroid["focal_b_ccode"]]
     top_rows = []
-    for (a, b), grp in wedges_centroid.groupby(["focal_a_ccode", "focal_b_ccode"]):
+    for keys, grp in wedges_centroid.groupby(
+            ["focal_a_ccode", "focal_b_ccode", "operation", "wedge_involves_endpoint"]):
         ranked = grp.reindex(grp["wedge"].abs().sort_values(ascending=False).index)
-        top_rows.append(ranked.head(args.top_k))
+        top_rows.append(ranked.head(args.top_k).assign(n_in_family=len(grp)))
     top_df = pd.concat(top_rows, ignore_index=True)
     top_path = out_dir / "top_k_wedges.csv"
     top_df.to_csv(top_path, index=False)
-    print(f"Wrote {top_path} (top {args.top_k} per focal pair)")
-
+    print(f"Wrote {top_path} (top {args.top_k} per pair x operation x endpoint class)")
 
 if __name__ == "__main__":
     main()

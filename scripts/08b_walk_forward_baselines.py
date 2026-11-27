@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
-"""Walk-forward NAIVE BASELINES on the exact splits and AUC sample as 08.
+"""Walk-forward evaluation of the GNN against naive baselines, scored on
+IDENTICAL dyad pairs (revised 2026-11-27 after audit).
 
-Added 2026-11-27. The GNN walk-forward AUCs in 08 have no reference
-point. A forecast of year t+h ties from year t is only interesting if it
-beats simply carrying the year-t network forward. This script scores
-cheap baselines with the SAME positives/negatives that
-stratified_link_auc draws in 08 (same seed, same target edge list), so
-rows here and in 08 are directly comparable.
+Needs script 08 run with --save-forecasts (forecast_s{split}_h{h}.pt). The
+GNN score for a dyad is the inner product of its forecast embeddings.
 
-Baselines (all computed from data observed at or before split_year):
-  persistence      1 if the dyad is tied in ANY layer at split_year, else 0
-  layer_count      number of layers in which the dyad is tied at split_year
-  recency_5y       share of the last 5 years (split-4..split) with any tie
-  degree_product   deg_i * deg_j at split_year (preferential attachment)
-  common_nbrs      common neighbours at split_year (merged graph)
-  random           uniform random scores (seed 123), sanity check ~0.5
+Three evaluations per (split, horizon), all on member dyads (both states
+COW members at split and at target year):
+  overall      positives = dyads tied at target year; negatives = untied.
+               Same sample as 08's link_pred_auc (consistency asserted).
+  formation    positives = dyads tied at target year but NOT at split;
+               negatives = dyads untied at both. Persistence is ~0.5 here
+               by construction; this is where a forecaster must add value.
+  dissolution  among dyads tied at split: positive = still tied at target,
+               negative = dissolved.
 
-Not included (flagged): an AME walk-forward forecast. 10_run_ame_baseline.R
-fits one AME on the full panel; a fair AME forecast needs a refit per
-split. Deferred until these baselines are in.
+Baselines (from data at or before split_year):
+  persistence, layer_count, recency_5y, degree_product, common_nbrs, random.
+Pre-specified primary baseline per evaluation (fixed before seeing results):
+  overall = persistence, formation = common_nbrs, dissolution = layer_count.
+For each, GNN minus primary baseline with a paired bootstrap 95% CI
+(1000 resamples of positives and negatives, seed 123).
 
-Output: <out-dir>/walk_forward_baselines.csv
-        <out-dir>/walk_forward_baselines_summary.csv  (mean AUC by horizon)
-If --gnn-backtest is given, also writes walk_forward_gnn_vs_baselines.csv.
+Outputs (in --out-dir):
+  walk_forward_eval_by_pair_set.csv   one row per split x h x eval x scorer
+  walk_forward_gnn_vs_primary.csv     GNN - primary baseline with CI
+  walk_forward_baselines_summary.csv  mean AUC by eval x scorer x horizon
 """
 from __future__ import annotations
 
@@ -35,17 +38,18 @@ import torch
 
 from gnn_forecast.diagnostic_v3 import (
     discover_sparse_layers, build_sparse_dataset, _merge_edge_indices,
-    stratified_link_auc_from_scores,
+    sample_auc_pairs, auc_from_pair_scores, member_mask, unique_dyads,
 )
 
 SEED = 123
+PRIMARY = {"overall": "persistence", "formation": "common_nbrs",
+           "dissolution": "layer_count"}
+N_BOOT = 1000
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def adjacency_any(snap, n: int) -> np.ndarray:
@@ -84,8 +88,11 @@ def main() -> None:
     ap.add_argument("--split-years", nargs="+", type=int,
                     default=[1985, 1990, 1995, 2000, 2005])
     ap.add_argument("--horizons", nargs="+", type=int, default=[5, 10, 15, 20])
+    ap.add_argument("--forecasts-dir", required=True,
+                    help="Directory of forecast_s{split}_h{h}.pt from 08 --save-forecasts")
     ap.add_argument("--gnn-backtest", default=None,
-                    help="Optional walk_forward_backtest.csv from script 08 to merge.")
+                    help="walk_forward_backtest.csv from 08; used to assert overall AUC matches")
+    ap.add_argument("--n-neg", type=int, default=1000)
     ap.add_argument("--out-dir", default="outputs_v4/walk_forward")
     args = ap.parse_args()
 
@@ -101,12 +108,17 @@ def main() -> None:
         df_cow = filter_layer_to_cow(df, cow_set)
         cow_filtered[name] = df_cow[(df_cow["year"] >= args.start_year)
                                     & (df_cow["year"] <= args.end_year)].copy()
-    ds = build_sparse_dataset(cow_filtered, year_range=(args.start_year, args.end_year))
+    ds = build_sparse_dataset(cow_filtered, year_range=(args.start_year, args.end_year), cow_set=cow_set)
     n = ds.num_nodes
     print(f"Dataset: {len(ds.years)} years, {n} nodes, layers={ds.layer_names}")
 
-    rng = np.random.default_rng(SEED)
-    rows = []
+    gnn_ref = None
+    if args.gnn_backtest:
+        gnn_ref = pd.read_csv(args.gnn_backtest).set_index(["split_year", "horizon"])["link_pred_auc"]
+
+    rng_rand = np.random.default_rng(SEED)
+    boot_rng = np.random.default_rng(SEED)
+    rows, comps = [], []
     for split in args.split_years:
         if split not in ds.snapshots:
             print(f"  SKIP split {split}: not in dataset years")
@@ -117,49 +129,97 @@ def main() -> None:
         recent = [y for y in range(split - 4, split + 1) if y in ds.snapshots]
         rec = sum(adjacency_any(ds.snapshots[y], n) for y in recent) / max(len(recent), 1)
         deg = a_any.sum(axis=1)
-        dprod = np.outer(deg, deg)
-        cn = a_any @ a_any
-        rand = rng.random((n, n)); rand = (rand + rand.T) / 2
+        rand = rng_rand.random((n, n)); rand = (rand + rand.T) / 2
         scores = {
             "persistence": a_any, "layer_count": a_cnt, "recency_5y": rec,
-            "degree_product": dprod, "common_nbrs": cn, "random": rand,
+            "degree_product": np.outer(deg, deg), "common_nbrs": a_any @ a_any,
+            "random": rand,
         }
+        split_edges = _merge_edge_indices(snap_t, torch.device("cpu"))
         for h in args.horizons:
             ty = split + h
             if ty not in ds.snapshots:
                 continue
+            fpath = Path(args.forecasts_dir) / f"forecast_s{split}_h{h}.pt"
+            if not fpath.exists():
+                print(f"  SKIP split {split} h={h}: no {fpath.name}")
+                continue
+            payload = torch.load(fpath, map_location="cpu", weights_only=False)
+            f = payload["forecast"].float()
+            assert payload["num_nodes"] == n and f.shape[0] == n, "forecast/node index mismatch"
+            all_scores = dict(scores, gnn=(f @ f.T).numpy())
+
             target = _merge_edge_indices(ds.snapshots[ty], torch.device("cpu"))
             if target.numel() == 0:
                 continue
-            for name, S in scores.items():
-                auc = stratified_link_auc_from_scores(
-                    torch.from_numpy(S), target, n,
-                )
-                rows.append({"split_year": split, "horizon": h, "target_year": ty,
-                             "baseline": name, "link_pred_auc": auc,
-                             "n_target_edges": int(target.size(1))})
-            print(f"  split {split} h={h}: " + ", ".join(
-                f"{r['baseline']}={r['link_pred_auc']:.3f}"
-                for r in rows if r["split_year"] == split and r["horizon"] == h))
+            mm = member_mask(ds, [split, ty])
+            pair_sets = {}
+            # overall: identical to 08's stratified_link_auc sample
+            pr = sample_auc_pairs(target, n, n_neg=args.n_neg, node_mask=mm)
+            if pr is not None:
+                pair_sets["overall"] = pr
+            # formation
+            t_d = unique_dyads(target); s_set = set(map(tuple, unique_dyads(split_edges).T.tolist()))
+            new = [d for d in map(tuple, t_d.T.tolist()) if d not in s_set]
+            if new:
+                new_ei = torch.tensor(new, dtype=torch.long).T
+                both = torch.cat([target, split_edges], dim=1) if split_edges.numel() else target
+                pr = sample_auc_pairs(new_ei, n, n_neg=args.n_neg, node_mask=mm,
+                                      exclude_edge_index=both)
+                if pr is not None:
+                    pair_sets["formation"] = pr
+            # dissolution (all member dyads tied at split; no sampling)
+            sd = unique_dyads(split_edges)
+            if sd.numel() > 0:
+                ok = (mm[sd[0]] & mm[sd[1]])
+                sd = sd[:, ok]
+                t_set = set(map(tuple, t_d.T.tolist()))
+                lab = np.array([tuple(d) in t_set for d in sd.T.tolist()])
+                if lab.any() and (~lab).any():
+                    pos, neg = sd[:, torch.from_numpy(lab)], sd[:, torch.from_numpy(~lab)]
+                    pair_sets["dissolution"] = (pos[0], pos[1], neg[0], neg[1])
 
+            for ev, (ps, pt, ns, nt) in pair_sets.items():
+                ps, pt, ns, nt = (x.numpy() for x in (ps, pt, ns, nt))
+                pair_scores = {k: (S[ps, pt], S[ns, nt]) for k, S in all_scores.items()}
+                for k, (sp, sn) in pair_scores.items():
+                    rows.append({"split_year": split, "horizon": h, "target_year": ty,
+                                 "evaluation": ev, "scorer": k,
+                                 "auc": auc_from_pair_scores(sp, sn),
+                                 "n_pos": len(sp), "n_neg": len(sn)})
+                if ev == "overall" and gnn_ref is not None and (split, h) in gnn_ref.index:
+                    ref = float(gnn_ref.loc[(split, h)])
+                    got = auc_from_pair_scores(*pair_scores["gnn"])
+                    assert abs(ref - got) < 1e-6, (
+                        f"overall GNN AUC {got:.6f} != 08's {ref:.6f} at split {split} h={h}; "
+                        "pair samples differ")
+                base = PRIMARY[ev]
+                gp, gn = pair_scores["gnn"]; bp, bn = pair_scores[base]
+                diff = auc_from_pair_scores(gp, gn) - auc_from_pair_scores(bp, bn)
+                bs = []
+                for _ in range(N_BOOT):
+                    ip = boot_rng.integers(0, len(gp), len(gp))
+                    ineg = boot_rng.integers(0, len(gn), len(gn))
+                    bs.append(auc_from_pair_scores(gp[ip], gn[ineg])
+                              - auc_from_pair_scores(bp[ip], bn[ineg]))
+                comps.append({"split_year": split, "horizon": h, "evaluation": ev,
+                              "primary_baseline": base, "gnn_minus_primary": diff,
+                              "ci_lo": float(np.percentile(bs, 2.5)),
+                              "ci_hi": float(np.percentile(bs, 97.5)),
+                              "n_pos": len(gp), "n_neg": len(gn)})
+            print(f"  split {split} h={h}: " + "; ".join(
+                f"{r['evaluation']} gnn={r['auc']:.3f}" for r in rows
+                if r["split_year"] == split and r["horizon"] == h and r["scorer"] == "gnn"))
+
+    if not rows:
+        raise SystemExit("No (split, horizon) evaluated: check --forecasts-dir and years.")
     df = pd.DataFrame(rows)
-    df.to_csv(out_dir / "walk_forward_baselines.csv", index=False)
-    summ = df.groupby(["baseline", "horizon"])["link_pred_auc"].mean().unstack("horizon")
+    df.to_csv(out_dir / "walk_forward_eval_by_pair_set.csv", index=False)
+    pd.DataFrame(comps).to_csv(out_dir / "walk_forward_gnn_vs_primary.csv", index=False)
+    summ = df.groupby(["evaluation", "scorer", "horizon"])["auc"].mean().unstack("horizon")
     summ.to_csv(out_dir / "walk_forward_baselines_summary.csv")
-    print("\nMean AUC by horizon:\n" + summ.round(3).to_string())
-
-    if args.gnn_backtest:
-        gnn = pd.read_csv(args.gnn_backtest)[["split_year", "horizon", "link_pred_auc"]]
-        gnn = gnn.rename(columns={"link_pred_auc": "gnn_auc"})
-        wide = df.pivot_table(index=["split_year", "horizon"], columns="baseline",
-                              values="link_pred_auc").reset_index()
-        comp = gnn.merge(wide, on=["split_year", "horizon"], how="inner")
-        comp["gnn_minus_persistence"] = comp["gnn_auc"] - comp["persistence"]
-        comp["gnn_minus_best_baseline"] = comp["gnn_auc"] - comp[
-            [c for c in scores if c != "random"]].max(axis=1)
-        comp.to_csv(out_dir / "walk_forward_gnn_vs_baselines.csv", index=False)
-        print("\nGNN minus best non-random baseline, by horizon:")
-        print(comp.groupby("horizon")["gnn_minus_best_baseline"].mean().round(3).to_string())
+    print("\nMean AUC by evaluation x scorer x horizon:\n" + summ.round(3).to_string())
+    print("\nGNN minus primary baseline:\n" + pd.DataFrame(comps).round(3).to_string(index=False))
 
 
 if __name__ == "__main__":

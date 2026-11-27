@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
-"""Planted-edge SBM validation for the R-GCN edge-intervention pipeline.
+"""Planted-bridge SBM validation for the edge-intervention pipeline.
 
-Runs n_replicates each of {planted, null} on a synthetic 3-block, 3-layer
-multiplex SBM. Both conditions hold ONE layer-0 dyad between focal A
-(ccode 2) and a block-2 partner. "planted": that dyad has weight 12
-(default; same total weight as the old 12 duplicate edges). "null": the
-same dyad with weight 1, an ordinary tie. Recovery test (fixed
-2026-11-27): remove each of focal A's ties one at a time and ask where
-the planted dyad ranks by |wedge| (delta_A - delta_B). The old test
-removed the partner's first k edge columns, which were not the planted
-ones.
+Redesigned 2026-11-27 after the audit (see simulation_v3.
+generate_sbm_with_planted_edge). Binary layers, weights all 1:
+  planted: tie A-P is A's ONLY route into cluster C (P is C's hub).
+  null:    A also has n_redundant direct ties into C, so A-P is ordinary.
+Each replicate removes every one of A's (and B's) ties one at a time and
+ranks A-P by ||dz_A|| (headline), |delta centroid_A| and |wedge A-B|.
+Two model-free scores: 2-hop reach loss (unique access, the plant's
+definition) and the L1 change in the GCN receptive field (degree-driven).
 
-Mirror of the planted-feature-shock SBM but for edge interventions.
+Pre-set gates (written to edge_recovery_gate.csv):
+  G1 planted: Wilson 95% lower bound of P(A-P in top 3 by ||dz_A||) >= 0.5
+  G2 null:    KS test of A-P's rank percentile vs Uniform(0,1), p > 0.05
+  G0 design validity: median ground-truth rank of A-P in planted <= 3
+     by 2-hop reach loss (construction check; if it fails, G1 is moot)
+Reported, not gated: GT agreement (Spearman), mirror B-Q rank and sign,
+shared-partner symmetry.
 
-Outputs:
-  outputs/regime_shock_simulation/edge_recovery_summary.csv
-  outputs/regime_shock_simulation/edge_recovery_per_replicate.csv
+Outputs (in --out-dir):
+  edge_recovery_per_replicate.csv, edge_recovery_summary.csv,
+  edge_recovery_gate.csv
 
 Usage:
-    PYTHONPATH=src python scripts/run_planted_edge_simulation.py \\
-        --n-replicates 10 --n-planted-edges 12 \\
-        --out-dir outputs/regime_shock_simulation
+    PYTHONPATH=src python scripts/09_run_planted_edge_simulation.py \\
+        --n-replicates 30 --out-dir outputs/regime_shock_simulation
 """
 from __future__ import annotations
 
@@ -30,86 +34,86 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from scipy.stats import kstest
 
 from gnn_forecast.simulation_v3 import run_planted_edge_study
 
 SEED = 123
 
 
+def wilson_lower(k: int, n: int, z: float = 1.959964) -> float:
+    if n == 0:
+        return float("nan")
+    p = k / n
+    den = 1 + z * z / n
+    centre = p + z * z / (2 * n)
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return float((centre - half) / den)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n-replicates", type=int, default=10)
-    ap.add_argument("--n-planted-edges", type=int, default=12,
-                    help="Planted dyad weight if --planted-weight is unset "
-                         "(kept for compatibility; one dyad is planted).")
-    ap.add_argument("--planted-weight", type=float, default=None)
+    ap.add_argument("--n-replicates", type=int, default=30)
     ap.add_argument("--num-epochs", type=int, default=50)
-    ap.add_argument("--symmetric-n-edges", type=int, default=5)
+    ap.add_argument("--n-redundant", type=int, default=4)
     ap.add_argument("--out-dir", default="outputs/regime_shock_simulation")
     args = ap.parse_args()
 
     torch.manual_seed(SEED)
     np.random.seed(SEED)
-
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"Planted-edge SBM validation: {args.n_replicates} replicates each "
-          f"of {{planted, null}}, n_planted_edges = {args.n_planted_edges}")
+    print(f"Planted-bridge SBM: {args.n_replicates} replicates each of "
+          f"planted/null, n_redundant={args.n_redundant}")
+    df = run_planted_edge_study(n_replicates=args.n_replicates,
+                                num_epochs=args.num_epochs,
+                                n_redundant=args.n_redundant, base_seed=SEED)
+    df.to_csv(out_dir / "edge_recovery_per_replicate.csv", index=False)
 
-    df = run_planted_edge_study(
-        n_replicates=args.n_replicates,
-        n_planted_edges=args.n_planted_edges,
-        num_epochs=args.num_epochs,
-        symmetric_n_edges=args.symmetric_n_edges,
-        planted_weight=args.planted_weight,
-    )
-
-    per_rep_path = out_dir / "edge_recovery_per_replicate.csv"
-    df.to_csv(per_rep_path, index=False)
-    print(f"\nWrote {per_rep_path}")
-
-    summary_rows = []
-    for scenario in ("planted", "null"):
-        sub = df[df["scenario"] == scenario]
-        summary_rows.append({
-            "scenario": scenario,
+    summary = []
+    for scen in ("planted", "null"):
+        sub = df[df["scenario"] == scen]
+        summary.append({
+            "scenario": scen,
             "n_replicates": len(sub),
+            "median_n_candidates": float(sub["n_candidates"].median()),
+            "median_rank_move": float(sub["rank_move"].median()),
             "median_rank_centroid": float(sub["rank_centroid"].median()),
-            "median_rank_cosine": float(sub["rank_cosine"].median()),
-            "frac_in_top_10_centroid": float(sub["in_top_10_centroid"].mean()),
-            "frac_in_top_10_cosine": float(sub["in_top_10_cosine"].mean()),
-            "mean_n_candidates": float(sub["n_candidates"].mean()),
-            "frac_in_top_3_centroid": float(sub["in_top_3_centroid"].mean()),
-            "frac_rank_1_centroid": float((sub["rank_centroid"] == 1).mean()),
-            "mean_rank_pct_centroid": float(sub["rank_pct_centroid"].mean()),
-            "median_rank_by_delta_a": float(sub["rank_by_delta_a"].median()),
+            "median_rank_wedge": float(sub["rank_wedge"].median()),
+            "median_rank_gt": float(sub["rank_gt"].median()),
+            "frac_top3_move": float(sub["in_top_3_move"].mean()),
+            "frac_top3_centroid": float(sub["in_top_3_centroid"].mean()),
+            "median_rank_pct_move": float(sub["rank_pct_move"].median()),
+            "median_rank_gt_rf": float(sub["rank_gt_rf"].median()),
+            "median_spearman_move_gt": float(sub["spearman_move_gt"].median()),
+            "median_spearman_move_gt_rf": float(sub["spearman_move_gt_rf"].median()),
+            "frac_top3_mirror_move": float((sub["mirror_rank_move"] <= 3).mean()),
+            "frac_mirror_sign_flip": float(sub["mirror_sign_flip"].mean()),
+            "median_shared_wedge_ratio": float(sub["shared_wedge_ratio"].median()),
         })
-    summary_df = pd.DataFrame(summary_rows)
-    summary_path = out_dir / "edge_recovery_summary.csv"
-    summary_df.to_csv(summary_path, index=False)
-    print(f"Wrote {summary_path}\n")
-    print(summary_df.to_string(index=False))
+    summary = pd.DataFrame(summary)
+    summary.to_csv(out_dir / "edge_recovery_summary.csv", index=False)
+    print(summary.T.to_string())
 
-    planted = summary_df[summary_df["scenario"] == "planted"].iloc[0]
-    null = summary_df[summary_df["scenario"] == "null"].iloc[0]
-    print("\n=== VERDICT ===")
-    print(f"  planted top-10 rate: {planted['frac_in_top_10_centroid']*100:.0f}%")
-    print(f"  null top-10 rate:    {null['frac_in_top_10_centroid']*100:.0f}%")
-    print(f"  planted median rank: {planted['median_rank_centroid']:.0f} of "
-          f"{planted['mean_n_candidates']:.0f}")
-    print(f"  null median rank:    {null['median_rank_centroid']:.0f}")
-    # Fix 2026-11-27: candidates are now only focal A's own ties (~20-25
-    # in the default SBM), so top-10 is too loose. Gate on top-3 for the
-    # planted run and on the null's mean rank percentile being near 0.5
-    # (an ordinary tie should rank roughly uniformly).
-    print(f"  planted top-3 rate:  {planted['frac_in_top_3_centroid']*100:.0f}%")
-    print(f"  null mean rank pct:  {null['mean_rank_pct_centroid']:.2f}")
-    if planted["frac_in_top_3_centroid"] >= 0.7 \
-       and 0.3 <= null["mean_rank_pct_centroid"] <= 0.7:
-        print("  PASS: dyad-toggle sweep recovers the planted tie.")
-    else:
-        print("  WEAK: investigate before claiming validation.")
+    pl = df[df["scenario"] == "planted"]
+    nu = df[df["scenario"] == "null"]
+    k = int(pl["in_top_3_move"].sum())
+    g1_lb = wilson_lower(k, len(pl))
+    ks_p = float(kstest(nu["rank_pct_move"], "uniform").pvalue) if len(nu) > 1 else float("nan")
+    g0 = float(pl["rank_gt"].median())
+    gate = pd.DataFrame([
+        {"gate": "G0_design_planted_median_gt_rank", "value": g0, "threshold": 3,
+         "pass": bool(g0 <= 3), "detail": "2-hop reach loss"},
+        {"gate": "G1_planted_top3_wilson_lb", "value": g1_lb, "threshold": 0.5,
+         "pass": bool(g1_lb >= 0.5), "detail": f"{k}/{len(pl)} in top 3"},
+        {"gate": "G2_null_rank_pct_ks_uniform_p", "value": ks_p, "threshold": 0.05,
+         "pass": bool(ks_p > 0.05), "detail": f"n={len(nu)}"},
+    ])
+    gate.to_csv(out_dir / "edge_recovery_gate.csv", index=False)
+    print(gate.to_string(index=False))
+    print("OVERALL:", "PASS" if gate["pass"].all() else "FAIL")
+
 
 if __name__ == "__main__":
     main()

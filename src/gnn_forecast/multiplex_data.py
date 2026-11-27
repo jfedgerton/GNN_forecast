@@ -59,6 +59,9 @@ class MultiplexTemporalDataset:
     # Metadata
     nodes_df: pd.DataFrame
     contiguity_map: Optional[Dict] = None
+    # Added 2026-11-27: year -> sorted node indices of COW system members
+    # that year. None means "treat every node as a member" (synthetic data).
+    members_by_year: Optional[Dict[int, List[int]]] = None
 
 
 def load_layer_csv(path: Path) -> pd.DataFrame:

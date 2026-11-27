@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
 """Validate embeddedness as an OUTCOME against states known to be central.
 
-Added 2026-11-27 (Jared's design). Question: do the states the R-GCN
-embedding marks as "embedded" match the states IR scholars treat as
-central? If not, knockout effects on embeddedness are uninterpretable.
+Added 2026-11-27 (Jared's design); revised after audit. Question: do the
+states the R-GCN embedding marks as "embedded" match the states IR
+scholars treat as central? If not, knockout effects on embeddedness are
+uninterpretable.
 
 Embeddedness scores per state-year (from a trained encoder):
-  neg_centroid   = -centroid_distance   (hypothesis: closer to centroid = embedded;
-                                         this is the paper's definition)
-  pos_centroid   = +centroid_distance   (reverse direction, reported as a diagnostic,
-                                         NOT as a second chance to pass)
-  mean_cosine    = mean cosine similarity to all other states
+  neg_centroid          -distance to the MEMBERS-ONLY centroid (the pipeline's
+                        definition after the 2026-11-27 fix). PRIMARY, fixed in
+                        advance.
+  neg_centroid_allnodes -distance to the all-node centroid (pre-fix pipeline)
+  pos_centroid          +distance (reverse direction; diagnostic only, NOT a
+                        second chance to pass)
+  mean_cosine           mean cosine similarity to other members
 
-Benchmarks per state-year:
-  major_power    COW major-power status (hard-coded below)
-  cinc           raw CINC from node_features.csv
-  deg_any, eigenvector, betweenness   networkx on the merged (any-layer) graph
-  deg_<layer>    degree in each layer
-  diplomatic     optional, --diplomatic-csv with columns ccode, year, value
-                 (e.g. COW Diplomatic Exchange in-degree). Not bundled.
+Benchmarks (COW members only): major_power (hard-coded COW majors), cinc,
+deg_any, eigenvector (giant component; 0 off it), pagerank, betweenness,
+deg_<layer>, optional diplomatic (--diplomatic-csv ccode,year,value).
 
-Evaluation is restricted to COW system members in that year.
-Per year: Spearman rho of each score with each continuous benchmark;
-top-10 overlap with the top-10 by each benchmark; AUC of each score for
-major-power status.
+Per year: Spearman rho; PARTIAL Spearman controlling for the model's own
+inputs (cinc, lp_gdp, lp_pop, milex_log) and deg_any (rank-transform, OLS
+residualise, correlate residuals); top-k overlap with k = min(k, n);
+major_recall_at_k (NaN if no majors); AUC for major-power status.
+Pooled major-power AUC uses within-year percentile ranks, with a
+year-block bootstrap CI (1000 resamples, seed 123).
+
+Pre-registered rule for neg_centroid (written to validation_verdict.csv):
+  C1  pooled major-power AUC > 0.70 and its 95% CI lower bound > 0.50
+  C2  median partial rho with eigenvector > 0.20, year-bootstrap CI excludes 0
+  C3  median partial rho with betweenness > 0.20, year-bootstrap CI excludes 0
+  PASS = C1 and C2 and C3.
 
 Outputs (<out-dir>):
-  embeddedness_state_year.csv     scores + benchmarks per state-year
-  validation_by_year.csv          rho / overlap / AUC per year
-  validation_summary.csv          medians across years + share of years rho > 0
+  embeddedness_state_year.csv, validation_by_year.csv,
+  validation_summary.csv, validation_verdict.csv
 """
 from __future__ import annotations
 
@@ -68,10 +74,8 @@ def is_major(ccode: int, year: int) -> int:
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def auc_binary(score: np.ndarray, label: np.ndarray) -> float:
@@ -84,9 +88,41 @@ def auc_binary(score: np.ndarray, label: np.ndarray) -> float:
 
 
 def top_k_overlap(a: pd.Series, b: pd.Series, k: int) -> float:
-    ta = set(a.nlargest(k).index)
-    tb = set(b.nlargest(k).index)
-    return len(ta & tb) / k
+    k = min(k, len(a))
+    if k == 0:
+        return float("nan")
+    return len(set(a.nlargest(k).index) & set(b.nlargest(k).index)) / k
+
+
+PARTIAL_CONTROLS = ["cinc", "lp_gdp", "lp_pop", "milex_log", "deg_any"]
+N_BOOT = 1000
+
+
+def partial_spearman(df: pd.DataFrame, x: str, y: str, controls: list) -> float:
+    """Spearman partial correlation of x and y given controls (rank-based:
+    rank all, residualise x and y on the ranked controls by OLS)."""
+    ctl = [c for c in controls if c not in (x, y)]
+    d = df[[x, y] + ctl].dropna()
+    if len(d) < len(ctl) + 5 or d[x].nunique() < 2 or d[y].nunique() < 2:
+        return float("nan")
+    r = d.rank()
+    Z = np.column_stack([np.ones(len(r))] + [r[c].to_numpy() for c in ctl])
+    def _res(v):
+        beta, *_ = np.linalg.lstsq(Z, v, rcond=None)
+        return v - Z @ beta
+    ex, ey = _res(r[x].to_numpy()), _res(r[y].to_numpy())
+    if ex.std() == 0 or ey.std() == 0:
+        return float("nan")
+    return float(np.corrcoef(ex, ey)[0, 1])
+
+
+def year_block_ci(by_year_vals: pd.Series, stat=np.nanmedian, seed: int = SEED):
+    v = by_year_vals.dropna().to_numpy()
+    if len(v) < 3:
+        return float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    bs = [stat(v[rng.integers(0, len(v), len(v))]) for _ in range(N_BOOT)]
+    return float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))
 
 
 def main() -> None:
@@ -117,12 +153,17 @@ def main() -> None:
     layer_names = payload.get("layer_names")
     layer_dfs = discover_sparse_layers(Path(args.data_dir), requested=layer_names,
                                        legacy_alliance_file=args.legacy_graph)
+    if args.legacy_graph:
+        print("LEGACY GRAPH MODE: one-way edges; both alliance layers read from "
+              "layer_alliances_defensive_offensive_undirected.csv; lat/lon zeroed.")
+        for name, df in layer_dfs.items():
+            print(f"  {name}: {len(df)} rows")
     cow_filtered = {}
     for name, df in layer_dfs.items():
         d = filter_layer_to_cow(df, cow_set)
         cow_filtered[name] = d[(d["year"] >= args.start_year) & (d["year"] <= args.end_year)].copy()
     ds = build_sparse_dataset(cow_filtered, year_range=(args.start_year, args.end_year),
-                              symmetrize=not args.legacy_graph)
+                              symmetrize=not args.legacy_graph, cow_set=cow_set)
     if payload.get("ccode_to_idx") and payload["ccode_to_idx"] != ds.ccode_to_idx:
         raise ValueError("Encoder node index does not match the rebuilt dataset; "
                          "rebuild with the same data and year range used in training.")
@@ -144,7 +185,11 @@ def main() -> None:
     enc.load_state_dict(payload["encoder_state_dict"]); enc.eval()
 
     raw["ccode"] = raw["ccode"].astype(int); raw["year"] = raw["year"].astype(int)
-    cinc = raw.set_index(["ccode", "year"])["cinc"] if "cinc" in raw.columns else None
+    raw_idx = raw.set_index(["ccode", "year"])
+    ctl_cols = [c for c in ("cinc", "lp_gdp", "lp_pop", "milex_log") if c in raw.columns]
+    missing_ctl = sorted(set(("cinc", "lp_gdp", "lp_pop", "milex_log")) - set(ctl_cols))
+    if missing_ctl:
+        print(f"WARNING: partial-correlation controls missing from node features: {missing_ctl}")
     dip = None
     if args.diplomatic_csv:
         d = pd.read_csv(args.diplomatic_csv)
@@ -156,11 +201,15 @@ def main() -> None:
         snap = ds.snapshots[y]
         with torch.no_grad():
             z = enc(feat.by_year[y], snap.edge_indices, snap.edge_weights, snap.layer_mask)
-        # Centroid over ALL nodes, exactly as edge_intervention computes it.
-        cd = torch.linalg.vector_norm(z - z.mean(0, keepdim=True), dim=1).numpy()
+        members = [i for i in range(ds.num_nodes) if (idx_to_cc[i], y) in cow_set]
+        zm = z[members]
+        # Members-only centroid, as the pipeline now computes it.
+        cd = torch.linalg.vector_norm(z - zm.mean(0, keepdim=True), dim=1).numpy()
+        cd_all = torch.linalg.vector_norm(z - z.mean(0, keepdim=True), dim=1).numpy()
         u = z / torch.linalg.vector_norm(z, dim=1, keepdim=True).clamp_min(1e-8)
-        cos = (u @ u.T).numpy(); np.fill_diagonal(cos, 0.0)
-        mcos = cos.sum(1) / (z.shape[0] - 1)
+        um = u[members]
+        cos = (um @ um.T).numpy(); np.fill_diagonal(cos, 0.0)
+        mcos = dict(zip(members, cos.sum(1) / max(len(members) - 1, 1)))
 
         G = nx.Graph(); G.add_nodes_from(range(ds.num_nodes))
         layer_deg = {}
@@ -169,28 +218,36 @@ def main() -> None:
             if snap.layer_mask.get(ln, False):
                 ei = snap.edge_indices[ln].numpy()
                 Gl = nx.Graph(); Gl.add_nodes_from(range(ds.num_nodes))
-                Gl.add_edges_from(zip(ei[0].tolist(), ei[1].tolist()))
+                Gl.add_edges_from((a, b) for a, b in zip(ei[0].tolist(), ei[1].tolist()) if a != b)
                 G.add_edges_from(Gl.edges())
                 ld = np.array([Gl.degree(i) for i in range(ds.num_nodes)], dtype=float)
             layer_deg[ln] = ld
-        members = [i for i in range(ds.num_nodes) if (idx_to_cc[i], y) in cow_set]
         H = G.subgraph(members).copy()
-        try:
-            eig = nx.eigenvector_centrality_numpy(H) if H.number_of_edges() else {}
-        except Exception:
-            eig = {}
-        btw = nx.betweenness_centrality(H) if H.number_of_edges() else {}
+        eig, btw, pr = {}, {}, {}
+        if H.number_of_edges():
+            giant = H.subgraph(max(nx.connected_components(H), key=len)).copy()
+            try:
+                eig = nx.eigenvector_centrality_numpy(giant)
+            except Exception as e:
+                print(f"  {y}: eigenvector failed ({e}); NaN")
+            btw = nx.betweenness_centrality(H)
+            pr = nx.pagerank(H)
         for i in members:
             cc = idx_to_cc[i]
             r = {"ccode": cc, "year": y,
                  "centroid_distance": float(cd[i]),
                  "neg_centroid": -float(cd[i]), "pos_centroid": float(cd[i]),
+                 "neg_centroid_allnodes": -float(cd_all[i]),
                  "mean_cosine": float(mcos[i]),
                  "major_power": is_major(cc, y),
-                 "cinc": float(cinc.get((cc, y), np.nan)) if cinc is not None else np.nan,
                  "deg_any": float(H.degree(i)),
-                 "eigenvector": float(eig.get(i, np.nan)),
+                 "eigenvector": float(eig.get(i, 0.0)) if eig else np.nan,
+                 "pagerank": float(pr.get(i, np.nan)),
                  "betweenness": float(btw.get(i, np.nan))}
+            for c in ctl_cols:
+                r[c] = float(raw_idx[c].get((cc, y), np.nan))
+            if "cinc" not in r:
+                r["cinc"] = np.nan
             for ln, ld in layer_deg.items():
                 r[f"deg_{ln}"] = float(ld[i])
             if dip is not None:
@@ -200,45 +257,91 @@ def main() -> None:
     sy = pd.DataFrame(rows)
     sy.to_csv(out_dir / "embeddedness_state_year.csv", index=False)
 
-    scores = ["neg_centroid", "pos_centroid", "mean_cosine"]
-    benches = ["cinc", "deg_any", "eigenvector", "betweenness"] + \
+    scores = ["neg_centroid", "neg_centroid_allnodes", "pos_centroid", "mean_cosine"]
+    benches = ["cinc", "deg_any", "eigenvector", "pagerank", "betweenness"] + \
               [f"deg_{ln}" for ln in ds.layer_names] + \
               (["diplomatic"] if dip is not None else [])
+    controls = [c for c in PARTIAL_CONTROLS if c in sy.columns]
     by_year = []
     for y, g in sy.groupby("year"):
         g = g.set_index("ccode")
-        for s in scores:
-            rec = {"year": y, "score": s, "n_states": len(g),
-                   "auc_major_power": auc_binary(g[s].values, g["major_power"].values),
-                   "top_k_overlap_major": (len(set(g[s].nlargest(args.top_k).index)
-                                               & set(g.index[g["major_power"] == 1]))
-                                           / max(int(g["major_power"].sum()), 1))}
-            for b in benches:
-                ok = g[[s, b]].dropna()
-                if len(ok) >= 5 and ok[b].nunique() > 1:
-                    rec[f"rho_{b}"] = float(spearmanr(ok[s], ok[b]).statistic)
-                    rec[f"top{args.top_k}_overlap_{b}"] = top_k_overlap(ok[s], ok[b], args.top_k)
+        n_major = int(g["major_power"].sum())
+        for s_ in scores:
+            k = min(args.top_k, len(g))
+            rec = {"year": y, "score": s_, "n_states": len(g), "n_major": n_major,
+                   "auc_major_power": auc_binary(g[s_].values, g["major_power"].values),
+                   "major_recall_at_k": (len(set(g[s_].nlargest(k).index)
+                                             & set(g.index[g["major_power"] == 1])) / n_major
+                                         if n_major > 0 else np.nan)}
+            for b_ in benches:
+                ok = g[[s_, b_]].dropna()
+                if len(ok) >= 5 and ok[b_].nunique() > 1 and ok[s_].nunique() > 1:
+                    rec[f"rho_{b_}"] = float(spearmanr(ok[s_], ok[b_]).statistic)
+                    rec[f"top{args.top_k}_overlap_{b_}"] = top_k_overlap(ok[s_], ok[b_], args.top_k)
                 else:
-                    rec[f"rho_{b}"] = np.nan
-                    rec[f"top{args.top_k}_overlap_{b}"] = np.nan
+                    rec[f"rho_{b_}"] = np.nan
+                    rec[f"top{args.top_k}_overlap_{b_}"] = np.nan
+                if b_ not in controls:
+                    rec[f"prho_{b_}"] = partial_spearman(g, s_, b_, controls)
             by_year.append(rec)
     by_year = pd.DataFrame(by_year)
     by_year.to_csv(out_dir / "validation_by_year.csv", index=False)
 
-    metric_cols = [c for c in by_year.columns if c.startswith(("rho_", "top", "auc_"))]
+    metric_cols = [c for c in by_year.columns
+                   if c.startswith(("rho_", "prho_", "top", "auc_", "major_recall"))]
     summ = by_year.groupby("score")[metric_cols].median().T
-    share_pos = by_year.groupby("score")[[c for c in metric_cols if c.startswith("rho_")]] \
-        .apply(lambda d: (d > 0).mean()).T
+    rho_cols = [c for c in metric_cols if c.startswith(("rho_", "prho_"))]
+    share_pos = by_year.groupby("score")[rho_cols].agg(
+        lambda d: float((d.dropna() > 0).mean()) if d.notna().any() else np.nan).T
     share_pos.index = [f"share_years_pos_{c}" for c in share_pos.index]
-    out = pd.concat([summ, share_pos])
+
+    # Pooled major-power AUC on within-year percentile ranks + year-block CI.
+    sy2 = sy.copy()
+    pooled = {}
+    years_arr = np.array(sorted(sy2["year"].unique()))
+    rng = np.random.default_rng(SEED)
+    boot_years = [years_arr[rng.integers(0, len(years_arr), len(years_arr))] for _ in range(N_BOOT)]
+    for s_ in scores:
+        sy2[f"pct_{s_}"] = sy2.groupby("year")[s_].rank(pct=True)
+        est = auc_binary(sy2[f"pct_{s_}"].values, sy2["major_power"].values)
+        by_y = {y: g for y, g in sy2.groupby("year")}
+        bs = []
+        for yrs in boot_years:
+            d = pd.concat([by_y[y] for y in yrs])
+            bs.append(auc_binary(d[f"pct_{s_}"].values, d["major_power"].values))
+        bs = np.array(bs, dtype=float)
+        pooled[s_] = (est, float(np.nanpercentile(bs, 2.5)), float(np.nanpercentile(bs, 97.5)))
+    pooled_df = pd.DataFrame({s_: {"pooled_auc_major": v[0], "pooled_auc_major_lo": v[1],
+                                   "pooled_auc_major_hi": v[2]} for s_, v in pooled.items()})
+    out = pd.concat([summ, share_pos, pooled_df])
     out.to_csv(out_dir / "validation_summary.csv")
     print("\nMedian across years (rows = metric, cols = embeddedness score):")
     print(out.round(3).to_string())
-    print("\nReading guide: the paper's definition is neg_centroid. It passes face "
-          "validity only if its rho with CINC and centralities is positive in most years "
-          "and auc_major_power is well above 0.5. pos_centroid is shown to reveal a "
-          "reversed scale; a better pos_centroid result means the definition, not the "
-          "data, needs rethinking.")
+
+    # Pre-registered verdict for the primary score.
+    prim = by_year[by_year["score"] == "neg_centroid"]
+    auc, lo, hi = pooled["neg_centroid"]
+    verdict = [{"criterion": "C1_pooled_major_auc", "estimate": auc, "ci_lo": lo, "ci_hi": hi,
+                "rule": "estimate > 0.70 and ci_lo > 0.50",
+                "pass": bool(auc > 0.70 and lo > 0.50)}]
+    for cname, col in (("C2_partial_rho_eigenvector", "prho_eigenvector"),
+                       ("C3_partial_rho_betweenness", "prho_betweenness")):
+        v = prim[col] if col in prim else pd.Series(dtype=float)
+        med = float(v.median()) if v.notna().any() else float("nan")
+        clo, chi = year_block_ci(v)
+        verdict.append({"criterion": cname, "estimate": med, "ci_lo": clo, "ci_hi": chi,
+                        "rule": "median > 0.20 and CI excludes 0",
+                        "pass": bool(med > 0.20 and (clo > 0 or chi < 0))})
+    verdict = pd.DataFrame(verdict)
+    overall = bool(verdict["pass"].all())
+    verdict = pd.concat([verdict, pd.DataFrame([{
+        "criterion": "OVERALL", "estimate": np.nan, "ci_lo": np.nan, "ci_hi": np.nan,
+        "rule": "C1 and C2 and C3 (score = neg_centroid, fixed in advance)",
+        "pass": overall}])], ignore_index=True)
+    verdict["partial_controls"] = ",".join(controls)
+    verdict.to_csv(out_dir / "validation_verdict.csv", index=False)
+    print("\nPre-registered verdict (neg_centroid):")
+    print(verdict.round(3).to_string(index=False))
 
 
 if __name__ == "__main__":

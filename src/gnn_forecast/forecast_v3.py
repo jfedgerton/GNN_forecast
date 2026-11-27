@@ -224,17 +224,26 @@ def rollout_forecast(
 def trajectory_centroid_distance(
     embeddings_by_year: Dict[int, torch.Tensor],
     focal_idx: int,
+    dataset: Optional[MultiplexTemporalDataset] = None,
 ) -> pd.DataFrame:
     """Return a DataFrame with one row per year: focal centroid distance,
-    mean centroid distance across all nodes."""
+    mean centroid distance. If `dataset` is given (2026-11-27), the
+    centroid and the mean are over that year's COW members (forecast years
+    use the last observed year's members)."""
+    from gnn_forecast.diagnostic_v3 import member_indices
     rows = []
     for y in sorted(embeddings_by_year.keys()):
         z = embeddings_by_year[y]
-        cd = centroid_distance(z)
+        mem = member_indices(dataset, y) if dataset is not None else None
+        cd = centroid_distance(z, mem)
+        if mem is not None:
+            mean_cd = float(cd[torch.as_tensor(mem, dtype=torch.long)].mean().item())
+        else:
+            mean_cd = float(cd.mean().item())
         rows.append({
             "year": y,
             "focal_centroid_dist": float(cd[focal_idx].item()),
-            "mean_centroid_dist": float(cd.mean().item()),
+            "mean_centroid_dist": mean_cd,
         })
     return pd.DataFrame(rows)
 
@@ -255,6 +264,8 @@ class ForecastScenarioResult:
     # perturbation actually changed (empty = the scenario was a no-op).
     years_changed: List[int] = field(default_factory=list)
     years_skipped: List[int] = field(default_factory=list)
+    n_window_years_changed: int = 0
+    window_len: int = 0
 
 
 def run_scenario_forecast(
@@ -288,8 +299,8 @@ def run_scenario_forecast(
     base_combined = {**base_emb, **base_fcst}
     cf_combined = {**cf_emb, **cf_fcst}
 
-    base_traj = trajectory_centroid_distance(base_combined, focal_idx)
-    cf_traj = trajectory_centroid_distance(cf_combined, focal_idx)
+    base_traj = trajectory_centroid_distance(base_combined, focal_idx, dataset)
+    cf_traj = trajectory_centroid_distance(cf_combined, focal_idx, dataset)
     base_traj["scenario"] = "baseline"
     cf_traj["scenario"] = feature_cfg.label
 
@@ -324,10 +335,10 @@ class EdgeScenarioConfig:
     partner_ccode: int
     layer_name: str
     operation: str                       # "remove" or "add"
-    perturb_start_year: Optional[int] = None   # None -> last_year - seq_len + 1
-    # Kept for backward compatibility with old configs; ignored.
+    perturb_start_year: Optional[int] = None   # None -> the GRU window (last seq_len years)
+    # DEPRECATED, ignored with a warning (kept so old configs still load).
     perturb_year: Optional[int] = None
-    symmetric_n_edges: int = 1
+    symmetric_n_edges: int = 1                 # DEPRECATED, unused
 
 
 def run_edge_scenario_forecast(
@@ -348,13 +359,16 @@ def run_edge_scenario_forecast(
     the focal-partner dyad in config.layer_name and re-encode that year;
     then roll the GRU forward from the counterfactual window.
 
-    A year is skipped (and listed in years_skipped) if the layer has no
-    data that year (layer_mask False) or the operation is a no-op there
-    (removing a tie that does not exist, adding one that does). With
-    strict=True, a scenario that changes NO year raises ValueError, so a
-    mislabelled scenario cannot silently report a near-zero effect.
+    A year is skipped (and listed in years_skipped) if the operation is a
+    no-op there (removing a tie that does not exist, or from a layer with
+    no data; adding one that exists). An add on an empty layer is applied
+    and the layer marked present. With strict=True, a scenario that changes
+    no year INSIDE the GRU window raises NoOpInterventionError, so a
+    mislabelled scenario cannot silently report a zero effect. Partial
+    windows are allowed but recorded (n_window_years_changed).
     """
-    from gnn_forecast.edge_intervention import toggle_dyad
+    from gnn_forecast.edge_intervention import toggle_dyad, NoOpInterventionError
+    import warnings
 
     if device is None:
         device = next(encoder.parameters()).device
@@ -364,14 +378,18 @@ def run_edge_scenario_forecast(
         raise ValueError(f"partner_ccode {config.partner_ccode} not in dataset")
     if config.operation not in ("add", "remove"):
         raise ValueError(f"operation must be add/remove, got {config.operation!r}")
+    if config.perturb_year is not None:
+        warnings.warn(f"{config.label}: perturb_year is ignored since 2026-11-27; "
+                      f"use perturb_start_year (default = GRU window).")
     focal_idx = dataset.ccode_to_idx[config.focal_ccode]
     partner_idx = dataset.ccode_to_idx[config.partner_ccode]
 
-    last_year = dataset.years[-1]
-    start = config.perturb_start_year
-    if start is None:
-        start = last_year - seq_len + 1
-    perturb_years = [y for y in dataset.years if start <= y <= last_year]
+    # The GRU reads exactly the last seq_len list entries (rollout_forecast).
+    gru_window = list(dataset.years[-seq_len:])
+    if config.perturb_start_year is None:
+        perturb_years = gru_window
+    else:
+        perturb_years = [y for y in dataset.years if y >= config.perturb_start_year]
 
     base_emb = encode_history(encoder, dataset, feat_set.by_year, device=device)
     cf_emb = dict(base_emb)
@@ -380,7 +398,8 @@ def run_edge_scenario_forecast(
     encoder.eval()
     for y in perturb_years:
         snap = dataset.snapshots[y]
-        if not snap.layer_mask.get(config.layer_name, False):
+        has_data = snap.layer_mask.get(config.layer_name, False)
+        if not has_data and config.operation == "remove":
             years_skipped.append(y)
             continue
         base_ei = {k: v.to(device) for k, v in snap.edge_indices.items()}
@@ -392,26 +411,32 @@ def run_edge_scenario_forecast(
         if not changed:
             years_skipped.append(y)
             continue
+        mod_mask = dict(snap.layer_mask)
+        mod_mask[config.layer_name] = True   # an added tie makes the layer present
         nf = feat_set.by_year[y].to(device)
         with torch.no_grad():
-            cf_emb[y] = encoder(nf, mod_ei, mod_ew, snap.layer_mask).detach().cpu()
+            cf_emb[y] = encoder(nf, mod_ei, mod_ew, mod_mask).detach().cpu()
         years_changed.append(y)
 
-    if not years_changed:
+    in_window = [y for y in years_changed if y in gru_window]
+    if not in_window:
         msg = (f"{config.label}: {config.operation} {config.focal_ccode}-"
-               f"{config.partner_ccode} in {config.layer_name} changed no year in "
-               f"{perturb_years} (layer missing or tie state already matches).")
+               f"{config.partner_ccode} in {config.layer_name} changed no year in the "
+               f"GRU window {gru_window} (changed: {years_changed}); the forecast "
+               f"cannot differ from baseline.")
         if strict:
-            raise ValueError(msg)
+            raise NoOpInterventionError(msg)
         print("  WARNING " + msg)
+    elif len(in_window) < len(gru_window):
+        print(f"  NOTE {config.label}: partial window, changed {in_window} of {gru_window}")
 
     base_fcst = rollout_forecast(gru, base_emb, forecast_until_year, seq_len)
     cf_fcst = rollout_forecast(gru, cf_emb, forecast_until_year, seq_len)
     base_combined = {**base_emb, **base_fcst}
     cf_combined = {**cf_emb, **cf_fcst}
 
-    base_traj = trajectory_centroid_distance(base_combined, focal_idx)
-    cf_traj = trajectory_centroid_distance(cf_combined, focal_idx)
+    base_traj = trajectory_centroid_distance(base_combined, focal_idx, dataset)
+    cf_traj = trajectory_centroid_distance(cf_combined, focal_idx, dataset)
     base_traj["scenario"] = "baseline"
     cf_traj["scenario"] = config.label
 
@@ -423,6 +448,8 @@ def run_edge_scenario_forecast(
         trajectory_counterfactual=cf_traj,
         years_changed=years_changed,
         years_skipped=years_skipped,
+        n_window_years_changed=len(in_window),
+        window_len=len(gru_window),
     )
 
 
@@ -433,8 +460,7 @@ def run_edge_scenario_forecast(
 # operation (e.g. removing an alliance ATOP does not code) raise in
 # run_edge_scenario_forecast(strict=True); script 15 catches and logs them.
 # UNVERIFIED: whether each of these ties exists in 2012-2016 in the
-# processed layers. Kinne DCA data may end before 2012, in which case the
-# IND-USA DCA scenario is skipped.
+# processed layers.
 EDGE_SCENARIOS: List[EdgeScenarioConfig] = [
     EdgeScenarioConfig(
         label="USA_loses_KOR_defensive_alliance",
@@ -451,14 +477,21 @@ EDGE_SCENARIOS: List[EdgeScenarioConfig] = [
         focal_ccode=710, partner_ccode=2,
         layer_name="fta", operation="add",
     ),
+    # Replaced 2026-11-27 (audit): RUS-CHN defensive removal is a no-op (no
+    # RUS-CHN alliance coded after 1980) and IND-USA DCA cannot change the
+    # 2012-2016 window if Kinne DCA ends ~2010. Replacements below are
+    # HYPOTHESES about tie state: RUS-BLR (365-370) defensive alliance
+    # (CSTO / Union State) assumed coded in ATOP through 2016; IND-USA
+    # defensive alliance assumed absent. Script 15 logs and skips any
+    # scenario that turns out to be a no-op.
     EdgeScenarioConfig(
-        label="RUS_loses_CHN_defensive_alliance",
-        focal_ccode=365, partner_ccode=710,
+        label="RUS_loses_BLR_defensive_alliance",
+        focal_ccode=365, partner_ccode=370,
         layer_name="defensive_alliances", operation="remove",
     ),
     EdgeScenarioConfig(
-        label="IND_gains_USA_DCA",
+        label="IND_gains_USA_defensive_alliance",
         focal_ccode=750, partner_ccode=2,
-        layer_name="dca", operation="add",
+        layer_name="defensive_alliances", operation="add",
     ),
 ]

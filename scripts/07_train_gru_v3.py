@@ -38,10 +38,8 @@ SEED = 123
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def main() -> None:
@@ -79,6 +77,7 @@ def main() -> None:
         cow_filtered[name] = years_in_range
     dataset = build_sparse_dataset(
         cow_filtered, year_range=(args.start_year, args.end_year),
+        cow_set=cow_set,
     )
     print(f"Dataset: {len(dataset.years)} years, {dataset.num_nodes} nodes")
     feat_set = load_node_features(

@@ -32,15 +32,14 @@ from gnn_forecast.node_features import load_node_features
 from gnn_forecast.joint_intervention import (
     JOINT_SCENARIOS, run_joint_intervention,
 )
+from gnn_forecast.edge_intervention import NoOpInterventionError
 
 SEED = 123
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def main() -> None:
@@ -77,6 +76,7 @@ def main() -> None:
 
     dataset = build_sparse_dataset(
         cow_filtered, year_range=(args.start_year, args.end_year),
+        cow_set=cow_set,
     )
     print(f"Dataset: {len(dataset.years)} years, {dataset.num_nodes} nodes, "
           f"layers={dataset.layer_names}")
@@ -93,6 +93,7 @@ def main() -> None:
     print(f"Loaded encoder: best_link_auc={payload['best_link_auc']:.4f}")
 
     rows = []
+    skipped = []
     for scenario in JOINT_SCENARIOS:
         if scenario.focal_ccode not in dataset.ccode_to_idx:
             print(f"  SKIP {scenario.label}: focal_ccode "
@@ -124,10 +125,11 @@ def main() -> None:
         print(f"\n=== {scenario.label} ===")
         try:
             result = run_joint_intervention(encoder, dataset, feat_set, scenario)
-        except ValueError as e:
-            # Fix 2026-11-27: a scenario whose edge toggle is a no-op
-            # (e.g. removing a tie that is not coded) is skipped, not run.
+        except NoOpInterventionError as e:
+            # Fix 2026-11-27: only a no-op edge toggle is skipped; any other
+            # ValueError (bad feature name, missing node) still raises.
             print(f"  SKIP {e}")
+            skipped.append({"scenario": scenario.label, "reason": str(e)})
             continue
         print(f"  delta_feature_only: {result.delta_feature_only:+.4f}")
         print(f"  delta_edge_only:    {result.delta_edge_only:+.4f}")
@@ -153,7 +155,12 @@ def main() -> None:
             "interaction_pct": result.interaction_pct,
         })
 
-    df = pd.DataFrame(rows)
+    cols = ["scenario", "focal_ccode", "partner_ccode", "feature", "feature_target_raw",
+            "layer", "operation", "cascade_year", "delta_feature_only", "delta_edge_only",
+            "delta_joint", "delta_additive", "interaction_term", "interaction_pct"]
+    df = pd.DataFrame(rows, columns=cols)   # header written even if every scenario skipped
+    pd.DataFrame(skipped, columns=["scenario", "reason"]).to_csv(
+        out_dir / "joint_intervention_skipped.csv", index=False)
     out_path = out_dir / "joint_intervention_summary.csv"
     df.to_csv(out_path, index=False)
     print(f"\nWrote {out_path} ({len(df)} scenarios)")

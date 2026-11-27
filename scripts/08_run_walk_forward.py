@@ -28,10 +28,8 @@ SEED = 123
 
 
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def main() -> None:
@@ -47,6 +45,8 @@ def main() -> None:
     ap.add_argument("--encoder-epochs", type=int, default=200)
     ap.add_argument("--gru-epochs", type=int, default=200)
     ap.add_argument("--out-dir", default="outputs/walk_forward")
+    ap.add_argument("--save-forecasts", action="store_true",
+                    help="Save forecast embeddings to <out-dir>/forecasts for 08b")
     args = ap.parse_args()
 
     torch.manual_seed(SEED); np.random.seed(SEED)
@@ -67,6 +67,7 @@ def main() -> None:
 
     full_dataset = build_sparse_dataset(
         cow_filtered, year_range=(args.start_year, args.end_year),
+        cow_set=cow_set,
     )
     full_feats = load_node_features(
         Path(args.node_features), full_dataset.ccode_to_idx, full_dataset.years,
@@ -78,6 +79,8 @@ def main() -> None:
         full_dataset=full_dataset, full_feats=full_feats,
         split_years=args.split_years, horizons=args.horizons,
         encoder_epochs=args.encoder_epochs, gru_epochs=args.gru_epochs,
+        node_features_path=Path(args.node_features),
+        save_forecasts_dir=(out_dir / "forecasts") if args.save_forecasts else None,
     )
 
     backtest_path = out_dir / "walk_forward_backtest.csv"

@@ -1,27 +1,36 @@
 #!/usr/bin/env python3
-"""Ensemble UQ + bootstrap CIs (paper §5.4).
+"""Ensemble uncertainty for the edge-intervention sweep (paper section 5.4).
 
-Train M=10 R-GCN encoders with seeds 123-132, run multi_focal_edge_sweep
-on each, and summarise the across-seed spread of every cell.
+Train M encoders (seeds 123..123+M-1), run multi_focal_edge_sweep on each,
+and summarise every cell across members.
 
-Fix 2026-11-27:
-  * Sweep uses dyad-toggle mode by default (--mode partner_k for the
-    random-target robustness check).
-  * The 2.5/97.5 percentiles over 10 seeds are an ENSEMBLE SPREAD, not a
-    bootstrap CI (with 10 draws they are close to min/max). Columns are
-    kept under their old names for figure code, and a one-sample t-test
-    across seeds plus a Benjamini-Hochberg FDR adjustment over all cells
-    is added (sig_fdr_*).
-  * The old log printed len(top)=20 as if it were the significant count;
-    the true count (560 of 6360 in the May run) is now printed and saved.
-  * Wedges (delta_a - delta_b) are now aggregated across seeds too; the
-    old file aggregated per-focal deltas and called them wedges.
-  * Partner degree counts each undirected dyad once (edges are mirrored).
+Two uncertainty sources (choose with --resample):
+  seed  (default): members differ only in the training seed. This is
+        SEED-STABILITY, not sampling uncertainty: a cell that is "stable"
+        replicates across random initialisations of the same data.
+  years: each member also trains on a bootstrap resample of the training
+        years (drawn with replacement; the last year is always kept since
+        it is the checkpoint-selection and sweep year). This adds data
+        uncertainty at the year level.
 
-Outputs:
-  outputs/uncertainty/ensemble_seed{S}_sweep.csv     (per-seed long-form)
-  outputs/uncertainty/bootstrap_counterfactual_cis.csv  (per cell mean/lo/hi/sig)
-  outputs/uncertainty/top_significant_wedges.csv    (top-K significant wedges)
+Statistics per cell (across members): mean, sd, 2.5/97.5% member quantiles
+(an ensemble spread, close to min/max for M=10, not a CI), and a
+one-sample t-test of mean == 0. Cells with sd below --sd-tol are flagged
+`degenerate` (no test; p set to NaN, not 1). Multiple testing:
+Benjamini-Hochberg within families (operation x whether the wedge involves
+a toggled endpoint), plus Benjamini-Yekutieli as a sensitivity check.
+
+SLURM array use:
+  --member-ids 0,1,2      train and sweep only those members
+  --aggregate-only        skip training; read ensemble_member*_sweep.csv
+
+Outputs (in --out-dir):
+  ensemble_member{i}_seed{S}_sweep.csv  per-member long form
+  ensemble_delta_summary.csv            per-focal delta cells
+  ensemble_wedges_centroid.csv          wedge cells (focal_a < focal_b)
+  significance_counts.csv               counts by family
+  top_stable_wedges.csv                 top 20 FDR-significant wedges
+  partner_degree_filter.csv             partner filter audit
 """
 from __future__ import annotations
 
@@ -50,11 +59,57 @@ from gnn_forecast.counterfactual import FOUR_FOCAL_CCODES
 SEED = 123
 
 
+def summarise_cells(df: pd.DataFrame, keys: List[str], cols: List[str],
+                    sd_tol: float = 1e-10) -> pd.DataFrame:
+    """Across-member summary per cell. n counts non-missing values."""
+    g = df.groupby(keys)
+    out = pd.DataFrame(index=g.size().index)
+    for c in cols:
+        x = g[c]
+        n = x.count()
+        out[f"{c}_n"] = n
+        out[f"{c}_mean"] = x.mean()
+        out[f"{c}_sd"] = x.std(ddof=1)
+        out[f"{c}_lo"] = x.quantile(0.025)
+        out[f"{c}_hi"] = x.quantile(0.975)
+        degen = (out[f"{c}_sd"].fillna(0) < sd_tol) | (n < 2)
+        se = out[f"{c}_sd"] / np.sqrt(n)
+        t = out[f"{c}_mean"] / se.where(~degen)
+        out[f"{c}_p"] = 2 * stats.t.sf(np.abs(t), df=(n - 1).clip(lower=1))
+        out[f"{c}_degenerate"] = degen.astype(int)
+    return out.reset_index()
+
+
+def bh_reject(p: np.ndarray, q: float, dependence: str = "bh") -> np.ndarray:
+    """Benjamini-Hochberg ('bh') or Benjamini-Yekutieli ('by') rejections.
+    NaN p-values (degenerate cells) are never rejected and do not count
+    toward m."""
+    p = np.asarray(p, dtype=float)
+    reject = np.zeros(len(p), dtype=bool)
+    ok = np.flatnonzero(~np.isnan(p))
+    m = len(ok)
+    if m == 0:
+        return reject
+    c_m = np.sum(1.0 / np.arange(1, m + 1)) if dependence == "by" else 1.0
+    order = ok[np.argsort(p[ok])]
+    passed = p[order] <= q * np.arange(1, m + 1) / (m * c_m)
+    if passed.any():
+        k = np.max(np.nonzero(passed)[0]) + 1
+        reject[order[:k]] = True
+    return reject
+
+
+def fdr_by_family(df: pd.DataFrame, pcol: str, family_cols: List[str],
+                  q: float, dependence: str = "bh") -> np.ndarray:
+    out = np.zeros(len(df), dtype=int)
+    for _, idx in df.groupby(family_cols).indices.items():
+        out[idx] = bh_reject(df[pcol].to_numpy()[idx], q, dependence).astype(int)
+    return out
+
+
 def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
-    src_in = [(int(c), int(y)) in cow_set for c, y in zip(df["source_ccode"], df["year"])]
-    tgt_in = [(int(c), int(y)) in cow_set for c, y in zip(df["target_ccode"], df["year"])]
-    keep = pd.Series(src_in) & pd.Series(tgt_in)
-    return df[keep.values].reset_index(drop=True)
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow as _f
+    return _f(df, cow_set)
 
 
 def main() -> None:
@@ -75,6 +130,11 @@ def main() -> None:
                           "than substantively meaningful counterfactuals."))
     ap.add_argument("--mode", choices=["dyad", "partner_k"], default="dyad")
     ap.add_argument("--fdr-q", type=float, default=0.05)
+    ap.add_argument("--resample", choices=["seed", "years"], default="seed")
+    ap.add_argument("--sd-tol", type=float, default=1e-10)
+    ap.add_argument("--member-ids", default=None,
+                    help="comma-separated member indices to run (SLURM array)")
+    ap.add_argument("--aggregate-only", action="store_true")
     ap.add_argument("--out-dir", default="outputs/uncertainty")
     args = ap.parse_args()
 
@@ -96,6 +156,7 @@ def main() -> None:
 
     dataset = build_sparse_dataset(
         cow_filtered, year_range=(args.start_year, args.end_year),
+        cow_set=cow_set,
     )
     feat_set = load_node_features(
         Path(args.node_features), dataset.ccode_to_idx, dataset.years,
@@ -146,130 +207,114 @@ def main() -> None:
     ]).to_csv(out_dir / "partner_degree_filter.csv", index=False)
 
     seeds = list(range(SEED, SEED + args.n_members))
-    per_seed_sweeps: List[pd.DataFrame] = []
+    member_ids = (list(range(args.n_members)) if args.member_ids is None
+                  else [int(x) for x in args.member_ids.split(",")])
 
-    for i, seed in enumerate(seeds):
-        print(f"\n=== Ensemble member {i+1}/{args.n_members} (seed={seed}) ===")
-        torch.manual_seed(seed); np.random.seed(seed)
-        # Train encoder
-        encoder_state_path = str(out_dir / f"encoder_seed{seed}.pt")
-        result = run_v3_diagnostic(
-            dataset, feat_set.by_year, feat_set.num_features,
-            num_epochs=args.num_epochs, seed=seed,
-            encoder_state_path=encoder_state_path,
-        )
-        # Reload encoder weights from saved best-epoch state
-        payload = torch.load(encoder_state_path, map_location="cpu", weights_only=False)
-        cfg = HeterogeneousEncoderConfig(**payload["encoder_config"])
-        encoder = HeterogeneousEncoder(payload["num_nodes"], cfg)
-        encoder.load_state_dict(payload["encoder_state_dict"])
-        encoder.eval()
-        # Run multi-focal sweep
-        long_df = multi_focal_edge_sweep(
-            encoder=encoder, dataset=dataset, feat_set=feat_set,
-            focal_ccodes=focal_ccodes,
-            partner_ccodes=filtered_partners,
-            symmetric_n_edges=args.symmetric_n_edges,
-            progress_every=10_000,
-            mode=args.mode,
-            seed=seed,
-        )
-        long_df["seed"] = seed
-        long_df["best_link_auc"] = result.best_link_auc
-        per_seed_path = out_dir / f"ensemble_seed{seed}_sweep.csv"
-        long_df.to_csv(per_seed_path, index=False)
-        print(f"  wrote {per_seed_path} ({len(long_df)} rows, best_auc={result.best_link_auc:.4f})")
-        per_seed_sweeps.append(long_df)
+    if not args.aggregate_only:
+        for i in member_ids:
+            seed = seeds[i]
+            print(f"\n=== Ensemble member {i} (seed={seed}, resample={args.resample}) ===")
+            torch.manual_seed(seed); np.random.seed(seed)
+            train_years = None
+            if args.resample == "years":
+                rng = np.random.default_rng([SEED, i])
+                pool = dataset.years[:-1]
+                train_years = sorted(rng.choice(pool, size=len(pool), replace=True).tolist()
+                                     + [dataset.years[-1]])
+            encoder_state_path = str(out_dir / f"encoder_member{i}_seed{seed}.pt")
+            result = run_v3_diagnostic(
+                dataset, feat_set.by_year, feat_set.num_features,
+                num_epochs=args.num_epochs, seed=seed,
+                encoder_state_path=encoder_state_path, train_years=train_years,
+            )
+            payload = torch.load(encoder_state_path, map_location="cpu", weights_only=False)
+            cfg = HeterogeneousEncoderConfig(**payload["encoder_config"])
+            encoder = HeterogeneousEncoder(payload["num_nodes"], cfg)
+            encoder.load_state_dict(payload["encoder_state_dict"])
+            encoder.eval()
+            long_df = multi_focal_edge_sweep(
+                encoder=encoder, dataset=dataset, feat_set=feat_set,
+                focal_ccodes=focal_ccodes, partner_ccodes=filtered_partners,
+                symmetric_n_edges=args.symmetric_n_edges, progress_every=10_000,
+                mode=args.mode, seed=seed,
+            )
+            long_df["member"] = i
+            long_df["seed"] = seed
+            long_df["resample"] = args.resample
+            long_df["n_unique_train_years"] = (len(set(train_years)) if train_years
+                                               else len(dataset.years))
+            long_df["best_link_auc"] = result.best_link_auc
+            p = out_dir / f"ensemble_member{i}_seed{seed}_sweep.csv"
+            long_df.to_csv(p, index=False)
+            print(f"  wrote {p} ({len(long_df)} rows, held-out AUC={result.best_link_auc:.4f})")
+        if args.member_ids is not None:
+            print("Member subset done; run with --aggregate-only after all members finish.")
+            return
 
-    # Combine across seeds, aggregate per (partner, layer, op, focal)
+    files = sorted(out_dir.glob("ensemble_member*_sweep.csv"))
+    if not files:
+        raise SystemExit(f"No ensemble_member*_sweep.csv in {out_dir}")
+    per_seed_sweeps = [pd.read_csv(f) for f in files]
+    modes = {m for d in per_seed_sweeps for m in d.get("resample", pd.Series(["?"])).unique()}
+    if len(modes) > 1:
+        raise SystemExit(f"Mixed resample modes in {out_dir}: {modes}")
+    if len(per_seed_sweeps) != args.n_members:
+        print(f"WARNING: found {len(per_seed_sweeps)} member files, expected {args.n_members}")
+
     print(f"\n=== Aggregating ensemble ({len(per_seed_sweeps)} members) ===")
     combined = pd.concat(per_seed_sweeps, ignore_index=True)
+    combined["focal_is_endpoint"] = combined.get(
+        "focal_is_endpoint", (combined["focal_ccode"] == combined["toggle_focal_ccode"]).astype(int))
     group_cols = ["toggle_focal_ccode", "partner_ccode", "layer_name",
-                  "operation", "focal_ccode"]
+                  "operation", "focal_ccode", "focal_is_endpoint"]
+    agg = summarise_cells(combined, group_cols, ["delta_centroid", "delta_cosine"], args.sd_tol)
+    fam = ["operation", "focal_is_endpoint"]
+    for c in ("delta_centroid", "delta_cosine"):
+        agg[f"spread_excl0_{c}"] = ((agg[f"{c}_lo"] > 0) | (agg[f"{c}_hi"] < 0)).astype(int)
+        agg[f"sig_fdr_{c}"] = fdr_by_family(agg, f"{c}_p", fam, args.fdr_q, "bh")
+        agg[f"sig_by_{c}"] = fdr_by_family(agg, f"{c}_p", fam, args.fdr_q, "by")
+    agg.to_csv(out_dir / "ensemble_delta_summary.csv", index=False)
 
-    def _summarise(df: pd.DataFrame, keys: List[str], cols: List[str]) -> pd.DataFrame:
-        g = df.groupby(keys)
-        out = g.size().rename("n_seeds").to_frame()
-        for c in cols:
-            x = g[c]
-            out[f"{c}_mean"] = x.mean()
-            out[f"{c}_sd"] = x.std(ddof=1)
-            out[f"{c}_lo"] = x.quantile(0.025)
-            out[f"{c}_hi"] = x.quantile(0.975)
-            # one-sample t-test of mean == 0 across seeds (seed = unit)
-            se = out[f"{c}_sd"] / np.sqrt(out["n_seeds"])
-            t = out[f"{c}_mean"] / se.replace(0, np.nan)
-            p = 2 * stats.t.sf(np.abs(t), df=out["n_seeds"] - 1)
-            out[f"{c}_p"] = np.where(np.isnan(p), 1.0, p)
-        return out.reset_index()
-
-    def _bh(p: np.ndarray, q: float) -> np.ndarray:
-        """Benjamini-Hochberg: boolean reject vector at FDR q."""
-        p = np.asarray(p, dtype=float)
-        m = len(p)
-        if m == 0:
-            return np.zeros(0, dtype=bool)
-        order = np.argsort(p)
-        thresh = q * (np.arange(1, m + 1) / m)
-        passed = p[order] <= thresh
-        k = np.max(np.nonzero(passed)[0]) + 1 if passed.any() else 0
-        reject = np.zeros(m, dtype=bool)
-        reject[order[:k]] = True
-        return reject
-
-    agg = _summarise(combined, group_cols, ["delta_centroid", "delta_cosine"])
-    # Old column names kept so figure code keeps working.
-    agg["wedge_significant_centroid"] = (
-        (agg["delta_centroid_lo"] > 0) | (agg["delta_centroid_hi"] < 0)
-    ).astype(int)
-    agg["wedge_significant_cosine"] = (
-        (agg["delta_cosine_lo"] > 0) | (agg["delta_cosine_hi"] < 0)
-    ).astype(int)
-    agg["sig_fdr_centroid"] = _bh(agg["delta_centroid_p"].values, args.fdr_q).astype(int)
-    agg["sig_fdr_cosine"] = _bh(agg["delta_cosine_p"].values, args.fdr_q).astype(int)
-    cis_path = out_dir / "bootstrap_counterfactual_cis.csv"
-    agg.to_csv(cis_path, index=False)
-    print(f"Wrote {cis_path}")
-
-    n_cells = len(agg)
-    n_spread = int(agg["wedge_significant_centroid"].sum())
-    n_fdr = int(agg["sig_fdr_centroid"].sum())
-    print(f"Per-focal delta cells: {n_cells}; spread excludes 0: {n_spread}; "
-          f"BH-FDR q={args.fdr_q}: {n_fdr}")
-
-    # True wedges, per seed then aggregated.
     wedge_frames = []
-    for seed_val, sdf in combined.groupby("seed"):
+    for member, sdf in combined.groupby("member"):
         w = pairwise_wedges(sdf, metric="delta_centroid")
-        w["seed"] = seed_val
+        w["member"] = member
         wedge_frames.append(w)
     wedges = pd.concat(wedge_frames, ignore_index=True)
     wkeys = ["toggle_focal_ccode", "partner_ccode", "layer_name", "operation",
-             "focal_a_ccode", "focal_b_ccode"]
-    wagg = _summarise(wedges, wkeys, ["wedge"])
-    # keep one ordering per unordered pair for the FDR family
+             "focal_a_ccode", "focal_b_ccode", "wedge_involves_endpoint"]
+    wagg = summarise_cells(wedges, wkeys, ["wedge"], args.sd_tol)
     wagg = wagg[wagg["focal_a_ccode"] < wagg["focal_b_ccode"]].reset_index(drop=True)
-    wagg["sig_fdr_wedge"] = _bh(wagg["wedge_p"].values, args.fdr_q).astype(int)
-    wagg_path = out_dir / "ensemble_wedges_centroid.csv"
-    wagg.to_csv(wagg_path, index=False)
-    n_w = len(wagg); n_wf = int(wagg["sig_fdr_wedge"].sum())
-    print(f"Wrote {wagg_path}: {n_w} wedge cells, BH-FDR significant: {n_wf}")
+    wfam = ["operation", "wedge_involves_endpoint"]
+    wagg["sig_fdr_wedge"] = fdr_by_family(wagg, "wedge_p", wfam, args.fdr_q, "bh")
+    wagg["sig_by_wedge"] = fdr_by_family(wagg, "wedge_p", wfam, args.fdr_q, "by")
+    wagg.to_csv(out_dir / "ensemble_wedges_centroid.csv", index=False)
 
-    pd.DataFrame([{
-        "mode": args.mode, "n_members": len(per_seed_sweeps),
-        "n_delta_cells": n_cells, "n_delta_spread_excl0": n_spread,
-        "n_delta_fdr": n_fdr, "n_wedge_cells": n_w, "n_wedge_fdr": n_wf,
-        "fdr_q": args.fdr_q,
-    }]).to_csv(out_dir / "significance_counts.csv", index=False)
+    counts = []
+    for (op, ep), sub in wagg.groupby(wfam):
+        counts.append({"table": "wedge", "operation": op, "involves_endpoint": int(ep),
+                       "n_cells": len(sub), "n_degenerate": int(sub["wedge_degenerate"].sum()),
+                       "n_fdr_bh": int(sub["sig_fdr_wedge"].sum()),
+                       "n_fdr_by": int(sub["sig_by_wedge"].sum())})
+    for (op, ep), sub in agg.groupby(fam):
+        counts.append({"table": "delta_centroid", "operation": op, "involves_endpoint": int(ep),
+                       "n_cells": len(sub), "n_degenerate": int(sub["delta_centroid_degenerate"].sum()),
+                       "n_fdr_bh": int(sub["sig_fdr_delta_centroid"].sum()),
+                       "n_fdr_by": int(sub["sig_by_delta_centroid"].sum())})
+    counts = pd.DataFrame(counts)
+    counts["resample"] = next(iter(modes))
+    counts["n_members"] = len(per_seed_sweeps)
+    counts["fdr_q"] = args.fdr_q
+    counts.to_csv(out_dir / "significance_counts.csv", index=False)
+    print(counts.to_string(index=False))
 
-    # Top-20 FDR-significant wedges (sorted by |mean|)
     sig = wagg[wagg["sig_fdr_wedge"] == 1].copy()
     sig["abs_mean"] = sig["wedge_mean"].abs()
     top = sig.sort_values("abs_mean", ascending=False).head(20)
-    top_path = out_dir / "top_significant_wedges.csv"
-    top.to_csv(top_path, index=False)
-    print(f"Wrote {top_path}: top {len(top)} of {n_wf} FDR-significant wedge cells "
-          f"({n_w} tested)")
+    top.to_csv(out_dir / "top_stable_wedges.csv", index=False)
+    print(f"Wrote top {len(top)} of {len(sig)} FDR-significant wedge cells "
+          f"({len(wagg)} tested, {len(per_seed_sweeps)} members, resample={next(iter(modes))})")
+
 
 if __name__ == "__main__":
     main()

@@ -66,6 +66,7 @@ def load_node_features(
     years: List[int],
     feature_columns: Optional[List[str]] = None,
     fill_with_country_mean: bool = True,
+    fit_end_year: Optional[int] = None,
 ) -> NodeFeatureSet:
     """Load country-year covariate CSV, build per-year feature tensors.
 
@@ -84,8 +85,14 @@ def load_node_features(
         DEFAULT_FEATURES are present.
     fill_with_country_mean : bool
         If True (default), missing (ccode, year) cells are first imputed
-        with that country's own mean across all available years before
-        falling back to the global mean.
+        with that country's own mean before falling back to the global mean.
+    fit_end_year : int, optional
+        Added 2026-11-27 to stop look-ahead in walk-forward. If set, the
+        country means used for imputation, the per-country fallback for
+        missing years, and the z-score mean/sd are computed from rows with
+        year <= fit_end_year only. Observed values in later years are kept
+        as observed (they are inputs at those years), only their imputation
+        and scaling use pre-cutoff statistics.
     """
     df = pd.read_csv(path)
     if "ccode" not in df.columns or "year" not in df.columns:
@@ -110,51 +117,59 @@ def load_node_features(
 
     df = df[["ccode", "year"] + feature_columns].copy()
 
+    # Restrict to the countries and years the model will see before any
+    # check or statistic (2026-11-27 audit).
+    df = df[df["ccode"].isin(set(ccode_to_idx)) & df["year"].isin(set(years))].copy()
+    fit = df if fit_end_year is None else df[df["year"] <= fit_end_year]
+    if fit.empty:
+        raise ValueError(f"No feature rows at or before fit_end_year={fit_end_year}")
+
     # Fail loudly on all-missing columns (fix 2026-11-27). lat/lon were
     # 100% NaN in the May 2026 node_features.csv; they were z-scored to a
     # constant 0 and silently fed to the encoder as dead inputs.
-    all_nan = [c for c in feature_columns if df[c].isna().all()]
+    all_nan = [c for c in feature_columns if fit[c].isna().all()]
     if all_nan:
         raise ValueError(
-            f"Feature columns {all_nan} are 100% missing in {path}. "
-            f"Fix the export (scripts/02b_patch_capital_coords.R for lat/lon) "
-            f"or pass feature_columns explicitly to drop them."
+            f"Feature columns {all_nan} are 100% missing in the requested "
+            f"countries/years of {path}. Fix the export "
+            f"(scripts/02b_patch_capital_coords.R for lat/lon) or pass "
+            f"feature_columns explicitly to drop them."
         )
     miss = df[feature_columns].isna().mean()
-    print("  Missing share by feature: "
+    print("  Missing share by feature (requested rows): "
           + ", ".join(f"{c}={miss[c]:.2f}" for c in feature_columns))
 
-    # Per-country forward-fill across years before global imputation
+    # Per-country mean imputation (statistics from the fit window only)
     if fill_with_country_mean:
+        cmeans = fit.groupby("ccode")[feature_columns].mean()
         df = df.sort_values(["ccode", "year"])
-        df[feature_columns] = (
-            df.groupby("ccode")[feature_columns]
-            .transform(lambda g: g.fillna(g.mean()))
-        )
+        fill = cmeans.reindex(df["ccode"]).set_axis(df.index)
+        df[feature_columns] = df[feature_columns].fillna(fill)
 
-    # Compute global standardization stats (ignoring NaN) on the FULL
-    # set of (ccode, year) rows, so that downstream years use the same
-    # normalization.
-    feat_array = df[feature_columns].to_numpy(dtype=np.float64)
-    feat_means = np.nanmean(feat_array, axis=0)
-    feat_stds = np.nanstd(feat_array, axis=0)
+    # Global standardization stats from the fit window only.
+    fit_after = df if fit_end_year is None else df[df["year"] <= fit_end_year]
+    fit_array = fit_after[feature_columns].to_numpy(dtype=np.float64)
+    feat_means = np.nanmean(fit_array, axis=0)
+    feat_stds = np.nanstd(fit_array, axis=0)
     feat_stds[feat_stds < 1e-8] = 1.0  # avoid divide-by-zero on constant features
 
-    # Build a quick lookup: (ccode, year) -> standardized feature row
+    feat_array = df[feature_columns].to_numpy(dtype=np.float64)
     df_z = df.copy()
     z_array = (feat_array - feat_means) / feat_stds
-    z_array = np.nan_to_num(z_array, nan=0.0)  # any remaining NaN → 0 (the global mean post-z-score)
+    z_array = np.nan_to_num(z_array, nan=0.0)  # remaining NaN -> 0 (fit-window mean)
     for i, col in enumerate(feature_columns):
         df_z[col] = z_array[:, i]
     lookup: Dict[Tuple[int, int], np.ndarray] = {
-        (int(r["ccode"]), int(r["year"])): r[feature_columns].to_numpy(dtype=np.float32)
-        for _, r in df_z.iterrows()
+        (int(cc), int(yy)): row.astype(np.float32)
+        for cc, yy, row in zip(df_z["ccode"], df_z["year"],
+                               df_z[feature_columns].to_numpy(dtype=np.float32))
     }
-    # Also build a per-country fallback (mean across years) for years missing entirely
-    per_country_mean: Dict[int, np.ndarray] = {}
-    for cc in df_z["ccode"].unique():
-        mat = df_z[df_z["ccode"] == cc][feature_columns].to_numpy(dtype=np.float32)
-        per_country_mean[int(cc)] = np.nanmean(mat, axis=0) if mat.size else np.zeros(len(feature_columns))
+    # Per-country fallback for years missing entirely: mean over fit-window years
+    fit_z = df_z if fit_end_year is None else df_z[df_z["year"] <= fit_end_year]
+    per_country_mean: Dict[int, np.ndarray] = {
+        int(cc): g[feature_columns].to_numpy(dtype=np.float32).mean(axis=0)
+        for cc, g in fit_z.groupby("ccode")
+    }
 
     num_nodes = len(ccode_to_idx)
     num_features = len(feature_columns)

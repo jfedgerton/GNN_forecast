@@ -14,9 +14,10 @@
 set -euo pipefail
 cd /storage/group/LiberalArts/default/jfe4_collab/GNN_forecast
 mkdir -p logs outputs_v4
-source hpc/activate.sh
+set +u; source hpc/activate.sh; set -u
+python -c 'import torch, networkx, scipy, pandas' || { echo 'missing python deps in venv'; exit 1; }
 export PYTHONHASHSEED=123
 export PYTHONPATH=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/src:${PYTHONPATH:-}
-echo "Start: $(date)  commit: $(git rev-parse --short HEAD)"
+echo "Start: $(date)  commit: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 python scripts/06_run_diagnostic_v3.py --num-epochs 200 --out-dir outputs_v4/diagnostic_v3
 echo "Done: $(date)"

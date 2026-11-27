@@ -243,9 +243,16 @@ def k_hop_partition(
     return partition
 
 
-def centroid_distance(emb: torch.Tensor) -> torch.Tensor:
-    """Per-node Euclidean distance to the centroid of all embeddings."""
-    centroid = emb.mean(dim=0, keepdim=True)
+def centroid_distance(emb: torch.Tensor, members=None) -> torch.Tensor:
+    """Per-node Euclidean distance to the centroid.
+
+    2026-11-27: if `members` (node indices) is given, the centroid is the
+    mean over those nodes only (COW members that year), so states outside
+    the system do not pull the reference point. Distances are returned for
+    every node.
+    """
+    ref = emb if members is None else emb[torch.as_tensor(list(members), dtype=torch.long)]
+    centroid = ref.mean(dim=0, keepdim=True)
     return torch.linalg.vector_norm(emb - centroid, dim=1)
 
 
@@ -294,8 +301,10 @@ def run_feature_intervention(
 
     # Per-state L2 displacement and centroid-distance shift
     displacement = torch.linalg.vector_norm(z_cf - z_base, dim=1).numpy()
-    cd_base = centroid_distance(z_base).numpy()
-    cd_cf = centroid_distance(z_cf).numpy()
+    from gnn_forecast.diagnostic_v3 import member_indices
+    _mem = member_indices(dataset, cascade_year)
+    cd_base = centroid_distance(z_base, _mem).numpy()
+    cd_cf = centroid_distance(z_cf, _mem).numpy()
     cd_delta = cd_cf - cd_base
 
     # Step 4 — k-hop partition (from focal in merged alliance graph at cascade_year)

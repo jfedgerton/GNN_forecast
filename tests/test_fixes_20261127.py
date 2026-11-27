@@ -215,16 +215,157 @@ def test_auc_wrapper_matches_from_scores_and_handles_ties():
 
 # ---------- planted edge ----------
 
-def test_planted_sbm_has_exactly_one_planted_dyad_with_weight():
-    from gnn_forecast.simulation_v3 import generate_sbm_with_planted_edge
-    rep = generate_sbm_with_planted_edge(num_nodes=24, num_years=3, seed=SEED)
-    null = generate_sbm_with_planted_edge(num_nodes=24, num_years=3, seed=SEED,
-                                          null_scenario=True)
-    for r, w in ((rep, 12.0), (null, 1.0)):
-        y = r.dataset.years[-1]
-        ei = r.dataset.snapshots[y].edge_indices[r.planted_layer]
-        ew = r.dataset.snapshots[y].edge_weights[r.planted_layer]
+def test_planted_bridge_design_and_reach_ground_truth():
+    from gnn_forecast.simulation_v3 import (generate_sbm_with_planted_edge,
+                                            reach_ground_truth)
+    pl = generate_sbm_with_planted_edge(num_years=3, seed=SEED)
+    nu = generate_sbm_with_planted_edge(num_years=3, seed=SEED, null_scenario=True)
+    block2 = set(np.flatnonzero(pl.dataset.nodes_df["block"].to_numpy() == 2).tolist())
+    for r in (pl, nu):
+        snap = r.dataset.snapshots[r.dataset.years[-1]]
+        for ln, ew in snap.edge_weights.items():
+            assert torch.all(ew == 1.0), "plant must be binary like the empirical layers"
+        ei = snap.edge_indices[r.planted_layer]
         hit = (((ei[0] == r.focal_a_idx) & (ei[1] == r.partner_idx))
                | ((ei[0] == r.partner_idx) & (ei[1] == r.focal_a_idx)))
         assert int(hit.sum()) == 2
-        assert torch.allclose(ew[hit], torch.full((2,), w))
+    # planted: every layer-0 tie between C and blocks 0/1 is A-P or B-Q
+    snap = pl.dataset.snapshots[pl.dataset.years[-1]]
+    ei = snap.edge_indices[pl.planted_layer]
+    cross = {(min(a, b), max(a, b)) for a, b in zip(ei[0].tolist(), ei[1].tolist())
+             if (a in block2) != (b in block2)}
+    assert cross == {tuple(sorted((pl.focal_a_idx, pl.partner_idx))),
+                     tuple(sorted((pl.focal_b_idx, pl.mirror_idx)))}
+    key = (pl.planted_layer, pl.partner_idx)
+    g_pl = reach_ground_truth(snap, pl.dataset.num_nodes, pl.focal_a_idx, [key])[key]
+    sn = nu.dataset.snapshots[nu.dataset.years[-1]]
+    g_nu = reach_ground_truth(sn, nu.dataset.num_nodes, nu.focal_a_idx, [key])[key]
+    assert g_pl >= len(block2) - 3 and g_nu == 0.0
+
+
+# ---------- round 2 (2026-11-27) ----------
+
+def _load_script(name):
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts" / name
+    spec = importlib.util.spec_from_file_location(name.replace(".py", ""), path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_bh_and_by_rejections_and_nan_handling():
+    m = _load_script("14_run_ensemble_uq.py")
+    p = np.array([0.001, 0.008, 0.039, 0.041, 0.042, 0.06, 0.074, 0.205, np.nan])
+    bh = m.bh_reject(p, 0.05, "bh")
+    # BH on the 8 finite p: thresholds q*i/8 -> 0.00625, 0.0125, ...; only first 2 pass
+    assert bh.tolist() == [True, True] + [False] * 7
+    by = m.bh_reject(p, 0.05, "by")
+    assert by.sum() <= bh.sum() and not by[-1]
+    df = pd.DataFrame({"p": [0.001, 0.5, 0.001, 0.5], "fam": ["a", "a", "b", "b"]})
+    assert m.fdr_by_family(df, "p", ["fam"], 0.05).tolist() == [1, 0, 1, 0]
+
+
+def test_summarise_cells_flags_degenerate_and_counts_n():
+    m = _load_script("14_run_ensemble_uq.py")
+    df = pd.DataFrame({"k": [1, 1, 1, 2, 2, 2], "v": [0.5, 0.5, 0.5, 1.0, 2.0, np.nan]})
+    out = m.summarise_cells(df, ["k"], ["v"]).set_index("k")
+    assert out.loc[1, "v_degenerate"] == 1 and np.isnan(out.loc[1, "v_p"])
+    assert out.loc[2, "v_n"] == 2 and out.loc[2, "v_degenerate"] == 0
+
+
+def test_partial_spearman_removes_shared_driver():
+    m = _load_script("17_validate_embeddedness.py")
+    rng = np.random.default_rng(SEED)
+    c = rng.normal(size=400)
+    df = pd.DataFrame({"x": c + 0.3 * rng.normal(size=400),
+                       "y": c + 0.3 * rng.normal(size=400), "c": c})
+    from scipy.stats import spearmanr
+    assert spearmanr(df["x"], df["y"]).statistic > 0.8
+    assert abs(m.partial_spearman(df, "x", "y", ["c"])) < 0.15
+
+
+def test_holdout_split_disjoint_and_mirrored():
+    from gnn_forecast.diagnostic_v3 import split_holdout_dyads, unique_dyads, _merge_edge_indices
+    from gnn_forecast.simulation_v3 import generate_sbm_with_features
+    rep = generate_sbm_with_features(num_nodes=30, num_years=2, seed=SEED)
+    snap = rep.dataset.snapshots[rep.dataset.years[-1]]
+    train, held = split_holdout_dyads(snap, frac=0.2, seed=SEED)
+    all_d = unique_dyads(_merge_edge_indices(snap, torch.device("cpu")))
+    assert held.size(1) == round(0.2 * all_d.size(1))
+    held_set = set(map(tuple, held.T.tolist()))
+    for ln, ei in train.edge_indices.items():
+        pairs = set(zip(ei[0].tolist(), ei[1].tolist()))
+        assert all((b, a) in pairs for a, b in pairs), "train layers must stay mirrored"
+        assert not ({(min(a, b), max(a, b)) for a, b in pairs} & held_set)
+
+
+def test_08b_overall_pairs_match_08_auc():
+    from gnn_forecast.diagnostic_v3 import (sample_auc_pairs, auc_from_pair_scores,
+                                            stratified_link_auc)
+    torch.manual_seed(SEED)
+    n = 50
+    s, t, _ = symmetrize_edge_index(np.arange(0, 25), np.arange(25, 50), np.ones(25))
+    ei = torch.tensor(np.stack([s, t]))
+    mask = torch.ones(n, dtype=torch.bool); mask[:5] = False
+    emb = torch.randn(n, 4)
+    ref = stratified_link_auc(emb, ei, n, node_mask=mask)
+    ps, pt, ns, nt = sample_auc_pairs(ei, n, node_mask=mask)
+    S = (emb @ emb.T).numpy()
+    assert auc_from_pair_scores(S[ps, pt], S[ns, nt]) == pytest.approx(ref, abs=1e-9)
+    assert bool(mask[ps].all() and mask[pt].all() and mask[ns].all() and mask[nt].all())
+
+
+def test_dyad_sweep_end_to_end_one_row_per_tie():
+    from gnn_forecast.simulation_v3 import generate_sbm_with_features, train_sbm_encoder
+    from gnn_forecast.edge_intervention import multi_focal_edge_sweep, dyad_exists
+    rep = generate_sbm_with_features(num_nodes=20, num_years=2, seed=SEED)
+    enc = train_sbm_encoder(rep, num_epochs=1)
+    ds = rep.dataset
+    focals = [ds.idx_to_ccode[0], ds.idx_to_ccode[1]]
+    y = ds.years[-1]
+    df = multi_focal_edge_sweep(enc, ds, rep.feat_set, focal_ccodes=focals,
+                                focal_year=y, mode="dyad", progress_every=10_000)
+    own = df[df["focal_ccode"] == df["toggle_focal_ccode"]]
+    key = ["toggle_focal_ccode", "partner_ccode", "layer_name"]
+    assert not own.duplicated(key).any()
+    # focal-focal tie toggled once, not twice
+    ff = own[own["partner_ccode"].isin(focals)]
+    assert len(ff) == len(ds.layer_names)
+    assert set(df["focal_is_endpoint"].unique()) <= {0, 1}
+    snap = ds.snapshots[y]
+    for _, r in own.head(25).iterrows():
+        a, b = ds.ccode_to_idx[r["toggle_focal_ccode"]], ds.ccode_to_idx[r["partner_ccode"]]
+        exists = dyad_exists(snap.edge_indices[r["layer_name"]], a, b)
+        assert r["operation"] == ("remove" if exists else "add")
+
+
+def test_edge_forecast_noop_outside_window_raises():
+    from gnn_forecast.simulation_v3 import generate_sbm_with_features, train_sbm_encoder
+    from gnn_forecast.forecast_v3 import (EmbeddingGRU, EdgeScenarioConfig,
+                                          run_edge_scenario_forecast)
+    from gnn_forecast.edge_intervention import NoOpInterventionError, dyad_exists
+    rep = generate_sbm_with_features(num_nodes=20, num_years=7, seed=SEED)
+    enc = train_sbm_encoder(rep, num_epochs=1)
+    ds = rep.dataset
+    ln = ds.layer_names[0]
+    # find a dyad absent in every year -> "remove" is a no-op everywhere
+    a = 0
+    b = next(j for j in range(1, ds.num_nodes)
+             if not any(dyad_exists(ds.snapshots[y].edge_indices[ln], a, j) for y in ds.years))
+    emb_dim = enc(rep.feat_set.by_year[ds.years[0]], ds.snapshots[ds.years[0]].edge_indices,
+                  ds.snapshots[ds.years[0]].edge_weights,
+                  ds.snapshots[ds.years[0]].layer_mask).shape[1]
+    gru = EmbeddingGRU(emb_dim, hidden_dim=8)
+    cfg = EdgeScenarioConfig(label="noop", focal_ccode=ds.idx_to_ccode[a],
+                             partner_ccode=ds.idx_to_ccode[b], layer_name=ln,
+                             operation="remove")
+    with pytest.raises(NoOpInterventionError):
+        run_edge_scenario_forecast(enc, gru, ds, rep.feat_set, cfg,
+                                   forecast_until_year=ds.years[-1] + 2, seq_len=5)
+    cfg_add = EdgeScenarioConfig(label="add", focal_ccode=ds.idx_to_ccode[a],
+                                 partner_ccode=ds.idx_to_ccode[b], layer_name=ln,
+                                 operation="add")
+    res = run_edge_scenario_forecast(enc, gru, ds, rep.feat_set, cfg_add,
+                                     forecast_until_year=ds.years[-1] + 2, seq_len=5)
+    assert res.n_window_years_changed == 5 and res.window_len == 5

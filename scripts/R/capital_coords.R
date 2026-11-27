@@ -1,67 +1,75 @@
-# capital_coords.R  (added 2026-11-27)
+# capital_coords.R  (added 2026-11-27, revised after audit)
 #
 # get_capital_coords(start_year, end_year) -> tibble(ccode, year,
-#   capcity_lat, capcity_lon), one row per COW state-year.
+#   capcity_lat, capcity_lon), one row per state-year.
 #
-# Source: peacesciencer::capitals (the table add_capital_distance() uses).
-# UNVERIFIED on Roar: the exact column names in the installed version.
-# The function looks for common spellings and STOPS with the column list
-# if it cannot find them, instead of returning NA silently.
-# If the table carries start/end years (capital moves, e.g. Brazil 1960,
-# Nigeria 1991, Pakistan 1959-), coordinates are assigned by year.
+# Source: peacesciencer::cow_capitals (the table add_capital_distance()
+# uses; `capitals` was removed in peacesciencer 0.6.0). Verified columns
+# in v1.2.9: ccode, statenme, capital, stdate, enddate (Date), lat, lng.
+#
+# Rules:
+#   * A capital is assigned to a year if it held on 1 January of that
+#     year (matches add_capital_distance(transsum = "jan1")). So Brazil is
+#     Rio de Janeiro in 1960 and Brasilia from 1961.
+#   * Years after the table's coverage end (2024-12-31) carry the last
+#     known capital forward.
+#   * Brasilia is stored at Brazil's centroid in the source table; it is
+#     overridden with the city's coordinates (-15.79, -47.88).
+# Stops loudly (no silent NA fallback) if the table or columns are missing.
 
 suppressPackageStartupMessages({
   library(dplyr)
   library(tidyr)
 })
 
-.pick_col <- function(df, candidates, what) {
-  hit <- intersect(candidates, names(df))
-  if (length(hit) == 0) {
-    stop(sprintf("capital table has no %s column. Looked for: %s. Columns present: %s",
-                 what, paste(candidates, collapse = ", "),
-                 paste(names(df), collapse = ", ")))
-  }
-  hit[1]
-}
-
 get_capital_coords <- function(start_year, end_year) {
   caps <- tryCatch(
-    get("capitals", envir = asNamespace("peacesciencer")),
-    error = function(e) stop("peacesciencer::capitals not found: ", conditionMessage(e))
+    peacesciencer::cow_capitals,
+    error = function(e) stop("peacesciencer::cow_capitals not found: ", conditionMessage(e))
   )
-  caps <- as_tibble(caps)
+  need <- c("ccode", "capital", "stdate", "enddate", "lat", "lng")
+  miss <- setdiff(need, names(caps))
+  if (length(miss) > 0) {
+    stop("cow_capitals lacks columns: ", paste(miss, collapse = ", "),
+         ". Columns present: ", paste(names(caps), collapse = ", "))
+  }
 
-  c_cc  <- .pick_col(caps, c("ccode", "ccode1"), "ccode")
-  c_lat <- .pick_col(caps, c("lat", "latitude", "caplat", "capital_lat"), "latitude")
-  c_lon <- .pick_col(caps, c("lng", "lon", "long", "longitude", "caplong", "capital_lon"), "longitude")
-  c_sy  <- intersect(c("styear", "startyear", "start_year", "year_start"), names(caps))
-  c_ey  <- intersect(c("endyear", "end_year", "year_end"), names(caps))
-
-  caps2 <- caps %>%
-    transmute(ccode = as.integer(.data[[c_cc]]),
-              capcity_lat = as.numeric(.data[[c_lat]]),
-              capcity_lon = as.numeric(.data[[c_lon]]),
-              styear = if (length(c_sy)) as.integer(.data[[c_sy[1]]]) else NA_integer_,
-              endyear = if (length(c_ey)) as.integer(.data[[c_ey[1]]]) else NA_integer_)
+  caps2 <- as_tibble(caps) %>%
+    transmute(ccode = as.integer(ccode),
+              capital = as.character(capital),
+              stdate = as.Date(stdate),
+              enddate = as.Date(enddate),
+              capcity_lat = as.numeric(lat),
+              capcity_lon = as.numeric(lng)) %>%
+    mutate(capcity_lat = ifelse(grepl("^Bras[ií]lia", capital), -15.79, capcity_lat),
+           capcity_lon = ifelse(grepl("^Bras[ií]lia", capital), -47.88, capcity_lon))
 
   if (any(abs(caps2$capcity_lat) > 90, na.rm = TRUE) ||
       any(abs(caps2$capcity_lon) > 180, na.rm = TRUE)) {
-    stop("capital coordinates out of range; lat/lon columns may be swapped or projected.")
+    stop("capital coordinates out of range; lat/lon may be swapped or projected.")
   }
 
-  grid <- tidyr::expand_grid(ccode = unique(caps2$ccode), year = start_year:end_year)
+  coverage_end <- as.integer(format(max(caps2$enddate, na.rm = TRUE), "%Y"))
+  grid <- tidyr::expand_grid(ccode = unique(caps2$ccode), year = start_year:end_year) %>%
+    mutate(jan1 = as.Date(sprintf("%d-01-01", pmin(year, coverage_end))))
 
-  if (length(c_sy) && length(c_ey)) {
-    out <- grid %>%
-      inner_join(caps2, by = "ccode", relationship = "many-to-many") %>%
-      filter(is.na(styear) | year >= styear,
-             is.na(endyear) | year <= endyear) %>%
-      group_by(ccode, year) %>%
-      slice(1) %>%                 # if periods overlap, keep the first listed
-      ungroup()
-  } else {
-    out <- grid %>% left_join(caps2 %>% distinct(ccode, .keep_all = TRUE), by = "ccode")
+  out <- grid %>%
+    inner_join(caps2, by = "ccode", relationship = "many-to-many") %>%
+    filter(stdate <= jan1, is.na(enddate) | enddate >= jan1) %>%
+    arrange(ccode, year, stdate) %>%
+    group_by(ccode, year) %>%
+    slice_tail(n = 1) %>%          # latest capital in force on 1 Jan
+    ungroup() %>%
+    select(ccode, year, capcity_lat, capcity_lon)
+
+  # Known-point checks: Washington DC, and Brasilia after the move.
+  us <- out %>% filter(ccode == 2) %>% slice(1)
+  if (nrow(us) == 1 && abs(us$capcity_lat - 38.9) > 1) {
+    stop("USA capital latitude is ", us$capcity_lat, ", expected ~38.9; check lat/lng columns.")
   }
-  out %>% select(ccode, year, capcity_lat, capcity_lon)
+  br <- out %>% filter(ccode == 140, year == 1970)
+  if (nrow(br) == 1 && abs(br$capcity_lat - (-15.79)) > 0.5) {
+    stop("Brazil 1970 capital latitude is ", br$capcity_lat, ", expected Brasilia (-15.79).")
+  }
+  out
 }

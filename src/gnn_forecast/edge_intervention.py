@@ -57,40 +57,43 @@ def _embeddedness_for_focals(
     focal_indices: List[int],
     major_power_indices: List[int],
     knn_k: int = 5,
+    members: Optional[List[int]] = None,
 ) -> Dict[int, Dict[str, float]]:
-    """Compute centroid distance, mean cosine, mean distance to majors, kNN density
+    """Centroid distance, mean cosine, mean distance to majors, kNN density
     for each focal. Returns {focal_idx: {metric_name: value}}.
 
-    Single forward pass over the embedding matrix; per-focal metrics are
-    cheap O(N) reductions. Cost is dominated by the kNN computation but
-    we only need it for the few focals.
+    2026-11-27: if `members` (COW-member node indices that year) is given,
+    the centroid, the cosine average and the kNN pool are computed over
+    members only, so states outside the system do not move the reference.
     """
-    # Centroid (Euclidean): focal-to-mean-of-others
     n = emb.size(0)
-    centroid = emb.mean(dim=0, keepdim=True)
+    ref_idx = (torch.arange(n, device=emb.device) if members is None
+               else torch.as_tensor(list(members), dtype=torch.long, device=emb.device))
+    ref = emb[ref_idx]
+    centroid = ref.mean(dim=0, keepdim=True)
     centroid_dist = torch.linalg.vector_norm(emb - centroid, dim=1)  # [N]
 
-    # Cosine: focal-to-mean-cosine vs all others (proximity)
     norm = torch.linalg.vector_norm(emb, dim=1, keepdim=True).clamp_min(1e-8)
     unit = emb / norm
-    cos_to_others = unit @ unit.T  # [N, N]
-    cos_to_others.fill_diagonal_(0.0)
-    mean_cos = cos_to_others.sum(dim=1) / max(n - 1, 1)  # [N]
+    cos_to_ref = unit @ unit[ref_idx].T               # [N, R]
+    is_ref = torch.zeros(n, dtype=torch.bool, device=emb.device)
+    is_ref[ref_idx] = True
+    self_in_ref = is_ref.float()                       # subtract self-similarity (=1)
+    denom = (ref_idx.numel() - self_in_ref).clamp_min(1.0)
+    mean_cos = (cos_to_ref.sum(dim=1) - self_in_ref) / denom
 
-    # Major-power distance: mean L2 from focal to each major-power embedding
     if major_power_indices:
-        mp_emb = emb[major_power_indices]  # [M, D]
-        # broadcast distances
-        diff = emb.unsqueeze(1) - mp_emb.unsqueeze(0)  # [N, M, D]
-        mp_dist = torch.linalg.vector_norm(diff, dim=2).mean(dim=1)  # [N]
+        mp_emb = emb[major_power_indices]
+        diff = emb.unsqueeze(1) - mp_emb.unsqueeze(0)
+        mp_dist = torch.linalg.vector_norm(diff, dim=2).mean(dim=1)
     else:
         mp_dist = torch.zeros(n, device=emb.device)
 
-    # k-NN density: mean L2 to k nearest neighbors (excluding self)
-    pairwise = torch.cdist(emb, emb)  # [N, N]
-    pairwise.fill_diagonal_(float("inf"))
-    knn_vals, _ = pairwise.topk(min(knn_k, n - 1), dim=1, largest=False)
-    knn_density = knn_vals.mean(dim=1)  # [N]
+    pairwise = torch.cdist(emb, ref)                  # [N, R]
+    pairwise[ref_idx, torch.arange(ref_idx.numel(), device=emb.device)] = float("inf")
+    kk = max(1, min(knn_k, ref_idx.numel() - 1))
+    knn_vals, _ = pairwise.topk(kk, dim=1, largest=False)
+    knn_density = knn_vals.mean(dim=1)
 
     out: Dict[int, Dict[str, float]] = {}
     for idx in focal_indices:
@@ -120,6 +123,12 @@ def _embeddedness_for_focals(
 #
 # Robustness ("partner_k" mode): add or remove k of the partner's ties,
 # with targets drawn at random from a seeded generator (seed 123).
+
+
+class NoOpInterventionError(ValueError):
+    """Raised when a requested edge intervention would change nothing
+    (tie state already matches, or the layer has no data that year).
+    Scripts catch this specifically, so real config errors still raise."""
 
 
 def dyad_mask(ei: torch.LongTensor, i: int, j: int) -> torch.BoolTensor:
@@ -305,6 +314,8 @@ def multi_focal_edge_sweep(
     mode: str = "dyad",
     seed: int = SEED,
     toggle_focal_ccodes: Optional[List[int]] = None,
+    target_seed: int = SEED,
+    include_focal_focal: bool = True,
 ) -> pd.DataFrame:
     """Sweep edge perturbations and report per-focal deltas.
 
@@ -325,6 +336,19 @@ def multi_focal_edge_sweep(
     toggle_focal_ccodes (dyad mode only): restrict which focals' ties are
     toggled (default: all focal_ccodes). Deltas are still recorded for
     every focal in focal_ccodes.
+
+    Revised 2026-11-27 after audit:
+      * default partners are COW members in focal_year (if known);
+      * include_focal_focal: focal-focal ties (e.g. USA-CHN) are toggled
+        once per unordered pair (toggle_focal = the smaller ccode);
+      * focal_is_endpoint marks rows where the focal is one end of the
+        toggled tie (direct effect) vs a bystander (indirect effect);
+      * partner_k: random targets exclude every focal, and each job's
+        targets come from its own generator seeded by (target_seed,
+        partner, layer, op), so draws are identical across ensemble
+        members and independent of job order;
+      * centroid/cosine use members only; delta_emb_norm = ||z_cf - z_base||
+        for the focal (direction-free size of the move).
     """
     if mode not in ("dyad", "partner_k"):
         raise ValueError(f"mode must be 'dyad' or 'partner_k', got {mode!r}")
@@ -332,8 +356,6 @@ def multi_focal_edge_sweep(
         device = next(encoder.parameters()).device
     encoder.eval()
     torch.manual_seed(seed)
-    np.random.seed(seed)
-    rng = np.random.default_rng(seed)
 
     if focal_year is None:
         focal_year = dataset.years[-1]
@@ -350,12 +372,18 @@ def multi_focal_edge_sweep(
     focal_indices = [ccode_to_idx[cc] for cc in focal_ccodes]
     focal_set = set(focal_ccodes)
 
+    from gnn_forecast.diagnostic_v3 import member_indices
+    members = member_indices(dataset, focal_year)
+    member_cc = {dataset.idx_to_ccode[i] for i in members}
     if partner_ccodes is None:
-        partner_ccodes = [cc for cc in ccode_to_idx.keys() if cc not in focal_set]
+        partner_ccodes = sorted(cc for cc in ccode_to_idx.keys()
+                                if cc not in focal_set and cc in member_cc)
 
     major_power_indices = [
         ccode_to_idx[cc] for cc in MAJOR_POWER_CCODES if cc in ccode_to_idx
     ]
+    layer_pos = {ln: i for i, ln in enumerate(dataset.layer_names)}
+    op_code = {"add": 1, "remove": 2}
 
     snap = dataset.snapshots[focal_year]
     nf = feat_set.by_year[focal_year].to(device)
@@ -365,7 +393,7 @@ def multi_focal_edge_sweep(
     with torch.no_grad():
         base_emb = encoder(nf, base_ei, base_ew, snap.layer_mask)
     baseline_metrics = _embeddedness_for_focals(
-        base_emb, focal_indices, major_power_indices,
+        base_emb, focal_indices, major_power_indices, members=members,
     )
 
     # Build the perturbation list up front so progress counts are exact.
@@ -377,7 +405,10 @@ def multi_focal_edge_sweep(
             if tf_cc not in ccode_to_idx:
                 raise ValueError(f"toggle_focal_ccode {tf_cc} not in dataset")
             tf_idx = ccode_to_idx[tf_cc]
-            for partner_ccode in partner_ccodes:
+            plist = list(partner_ccodes)
+            if include_focal_focal:
+                plist += [f for f in focal_ccodes if f > tf_cc and f not in plist]
+            for partner_ccode in plist:
                 if partner_ccode == tf_cc:
                     continue
                 p_idx = ccode_to_idx[partner_ccode]
@@ -401,11 +432,15 @@ def multi_focal_edge_sweep(
             mod_ei, mod_ew, changed = toggle_dyad(
                 base_ei, base_ew, ln, ccode_to_idx[tf_cc], p_idx, op, device,
             )
-            n_changed = int(changed)
+            if not changed:
+                raise RuntimeError(f"dyad job {tf_cc}-{partner_ccode} {ln} {op} was a no-op")
+            n_changed = 1
         else:
+            job_rng = np.random.default_rng(
+                [int(target_seed), int(partner_ccode), layer_pos.get(ln, 0), op_code[op]])
             mod_ei, mod_ew = _modify_edges_symmetric(
                 base_ei, base_ew, ln, p_idx, op, symmetric_n_edges,
-                dataset.num_nodes, device, rng=rng,
+                dataset.num_nodes, device, rng=job_rng, exclude=focal_indices,
             )
             n_changed = abs(
                 int(unique_dyad_degree(mod_ei[ln], dataset.num_nodes)[p_idx])
@@ -414,8 +449,9 @@ def multi_focal_edge_sweep(
         with torch.no_grad():
             cf_emb = encoder(nf, mod_ei, mod_ew, snap.layer_mask)
         cf_metrics = _embeddedness_for_focals(
-            cf_emb, focal_indices, major_power_indices,
+            cf_emb, focal_indices, major_power_indices, members=members,
         )
+        move = torch.linalg.vector_norm(cf_emb - base_emb, dim=1)
         for focal_ccode, focal_idx in zip(focal_ccodes, focal_indices):
             row = {
                 "mode": mode,
@@ -426,6 +462,8 @@ def multi_focal_edge_sweep(
                 "n_dyads_changed": n_changed,
                 "focal_ccode": focal_ccode,
                 "focal_idx": focal_idx,
+                "focal_is_endpoint": int(focal_ccode in (tf_cc, partner_ccode)),
+                "delta_emb_norm": float(move[focal_idx].item()),
             }
             row.update(_metric_row(baseline_metrics[focal_idx], cf_metrics[focal_idx]))
             rows.append(row)
@@ -472,6 +510,9 @@ def pairwise_wedges(
                     continue
                 out_rows.append({
                     "toggle_focal_ccode": tf,
+                    # 1 if a or b is an endpoint of the toggled tie (direct
+                    # effect on one side); 0 if both are bystanders.
+                    "wedge_involves_endpoint": int(tf in (a, b) or partner in (a, b)),
                     "partner_ccode": partner,
                     "layer_name":    layer,
                     "operation":     op,

@@ -59,7 +59,8 @@ def test_sweep_matches_edge_scenario_forecast(world):
     assert len(one) == 1
     long, audit = run_isolation_sweep(enc, gru, ds, feats.by_year, one, seq_len=5,
                                       config=SweepConfig(focal_ccodes=(CC0 + A,),
-                                                         windows=(4,), horizons=(1, 5)),
+                                                         windows=(4,), horizons=(1, 5),
+                                                         tie_outcomes=False),
                                       verbose=False)
     ref = run_edge_scenario_forecast(
         enc, gru, ds, feats,
@@ -110,7 +111,8 @@ def test_window_skips_years_where_toggle_is_noop(world):
     assert pick is not None
     _, audit = run_isolation_sweep(enc, gru, ds, feats.by_year, rem[rem.cand_id == pick.cand_id],
                                    seq_len=5, config=SweepConfig(focal_ccodes=(CC0 + A,),
-                                                                 windows=(0, 2, 4), horizons=(1,)),
+                                                                 windows=(0, 2, 4), horizons=(1,),
+                                                                 tie_outcomes=False),
                                    verbose=False)
     a4 = audit[audit.i == 4].iloc[0]
     assert a4["n_years_changed"] == sum(expect)
@@ -285,7 +287,9 @@ def test_pilot_scenarios_run_and_remove_all_counts(world):
     assert len(tp) and "delta_mech" not in d.columns and "excess_mech" not in d.columns
     ra = tp[tp.label == allrm["label"]]
     assert (ra.n_partners_left == 0).all() and ra["delta"].isna().all()
-    rs = tp[(tp.kind == "remove_single") & (tp.n_partners_left > 0)]
+    # h = 0 (year-t calibration, valid on the fixture); h > 0 may be an
+    # INVALID horizon for the untrained fixture models, where NaN is correct
+    rs = tp[(tp.kind == "remove_single") & (tp.n_partners_left > 0) & (tp.horizon == 0)]
     assert len(rs) and rs["delta"].notna().all()
     assert tp[tp.horizon == 0]["delta_heur"].isna().all()
     assert tp[tp.horizon == 5]["delta_heur"].notna().any()
@@ -376,18 +380,31 @@ def test_sweep_tie_outcomes_columns_and_mechanics(world):
         np.testing.assert_allclose(got[f"d_{o}"], float(oc[o][0] - ob[o][0]), atol=1e-6)  # NaN==NaN
 
 
-def test_sweep_per_horizon_calibration_runs(world):
-    """Default calibration is walk-forward per horizon; tie deltas finite for
-    a non-focal removal and heuristic xheur only exists where computed."""
+def test_sweep_oos_calibration_runs(world):
+    """Default calibration is out of sample: origin models trained only on
+    years <= b. Here the 'training' is a stand-in (the fixture encoder) to
+    test the plumbing; the sweep refuses to run without oos_calibrations."""
+    from gnn_forecast.tie_outcomes import fit_oos_calibrations, train_origin_rollouts
     ds, feats, enc, gru = world
     fa = CC0 + A
     cand = build_candidates(ds, [fa], n_shared_per_layer=0, n_random_per_layer=0)
     sel = cand[(cand.op == "remove") & (cand.a_ccode != fa) & (cand.b_ccode != fa)].head(2)
-    long, _ = run_isolation_sweep(enc, gru, ds, feats.by_year, sel, seq_len=5,
-                                  config=SweepConfig(focal_ccodes=(fa,), windows=(0,),
-                                                     horizons=(1, 5)), verbose=False)
-    assert long["d_p_partners"].notna().all()
-    assert long["d_exp_degree"].notna().all()
+    cfg = SweepConfig(focal_ccodes=(fa,), windows=(0,), horizons=(1, 5))
+    with pytest.raises(ValueError):
+        run_isolation_sweep(enc, gru, ds, feats.by_year, sel, seq_len=5, config=cfg, verbose=False)
+    rolls = train_origin_rollouts(ds, [2006, 2011], 5, 5, lambda b, f_: enc,
+                                  lambda b: feats.by_year, gru_epochs=3, seed=123)
+    cals, report = fit_oos_calibrations(rolls, ds, [1, 5])
+    assert set(report.horizon) == {1, 5} and (report.n_origins == 2).all()
+    assert "holdout_auc" in report and report.holdout_origin.eq(2011).all()
+    long, _ = run_isolation_sweep(enc, gru, ds, feats.by_year, sel, seq_len=5, config=cfg,
+                                  verbose=False, oos_calibrations=cals)
+    for h, c in cals.items():
+        d = long[long.horizon == h]
+        if c.valid:
+            assert d["d_exp_degree"].notna().all()
+        else:                                   # invalid horizon: tie outcomes NaN
+            assert d["d_exp_degree"].isna().all() and d["d_p_partners"].isna().all()
 
 
 def test_fit_horizon_calibrations_walk_forward(world):
@@ -406,4 +423,6 @@ def test_fit_horizon_calibrations_walk_forward(world):
     for c in cals.values():
         assert (c.union.b > 0) == (c.auc_union > 0.5)
     n_neg = sum(c.union.b <= 0 for c in cals.values())
-    assert sum("calibration slope" in str(x.message) for x in w) == n_neg
+    assert sum("calibration INVALID" in str(x.message) for x in w) >= n_neg
+    for c in cals.values():
+        assert c.valid == (c.union.b > 0 and c.auc_union > 0.5 and c.union.converged)

@@ -140,7 +140,9 @@ def run_replicate(world: str, rep: int, encoder_epochs: int = 60,
     fa = CC0 + A
     cand = build_candidates(ds, [fa], n_shared_per_layer=100, n_random_per_layer=100,
                             seed=seed)
-    cfg = SweepConfig(focal_ccodes=(fa,), windows=(0, 2, 4), horizons=(5, 10))
+    # this check uses delta_cd_z only; tie outcomes (and their calibration)
+    # are not needed here
+    cfg = SweepConfig(focal_ccodes=(fa,), windows=(0, 2, 4), horizons=(5, 10), tie_outcomes=False)
     long, _ = run_isolation_sweep(enc, gru, ds, feats.by_year, cand, seq_len=5,
                                   config=cfg, verbose=False)
     long["world"] = world; long["rep"] = rep

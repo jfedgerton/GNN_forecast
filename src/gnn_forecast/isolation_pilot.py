@@ -43,6 +43,7 @@ from gnn_forecast.isolation_ranking import rollout_batched, _layer_dyads
 from gnn_forecast.heuristic_baseline import HeuristicTieModel, apply_edits_adj, predict_many
 from gnn_forecast.tie_outcomes import (
     build_spec, fit_calibration, fit_horizon_calibrations, layer_adjacency, outcome_names,
+    rescale_calibrations,
     outcomes_from_P, prob_matrices, toggled_dyad_mask, toggled_partner_mask,
 )
 
@@ -168,7 +169,9 @@ def run_pilot_scenarios(
     tie and its set are scored on the same untouched partners.
     tie_cache: optional dict reused across calls with the same models and
     data; holds the calibrations and the heuristic model so repeated calls
-    (greedy set search) do not refit them.
+    (greedy set search) do not refit them. Put out-of-sample calibrations
+    (tie_outcomes.fit_oos_calibrations) under "oos_cals"; without them the
+    legacy in-sample calibration is used with a warning.
 
     Returns (deltas, baseline). deltas: one row per scenario x horizon x
     measured focal x measure, with delta (cf - base) and n_edits_applied at t.
@@ -221,7 +224,18 @@ def run_pilot_scenarios(
             cache["cals"] = {0: fit_calibration(base_win[-1], dataset, members_t)}
         cals = cache["cals"]
         need = [h for h in hpos if h not in cals]
-        if need:
+        if need and "oos_cals" in cache:
+            # GPT audit fix: out-of-sample calibrations (models refit at
+            # earlier origins), mapped onto this model's baseline score scale
+            miss = [h for h in need if h not in cache["oos_cals"]]
+            if miss:
+                raise ValueError(f"oos_cals lack horizons {miss}")
+            cals.update(rescale_calibrations({h: cache["oos_cals"][h] for h in need},
+                                             base_roll, members_t))
+        elif need:
+            import warnings
+            warnings.warn("no oos_cals in tie_cache: using the legacy in-sample walk-forward "
+                          "calibration (final models reused)", RuntimeWarning)
             cals.update(fit_horizon_calibrations({y: e.cpu() for y, e in base_emb.items()},
                                                  gru.cpu(), dataset, need, seq_len=seq_len))
             gru.to(device)

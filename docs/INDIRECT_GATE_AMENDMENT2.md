@@ -31,22 +31,39 @@ repo. Auditor B's numbers are reported next to the new result.
 | 6 | Calibration is the pipeline default (walk-forward per horizon), so the gate tests the estimator used in the paper. | Calibration drift; the gate tested year-t calibration while the paper uses another |
 | 7 | Any NaN test statistic counts as FAIL. | NaN could pass silently |
 
+## Revision after the GPT audit (spec "a2.1", approved by Jared 2026-11-28)
+
+Still no model run on seeds 2123-2152 (smoke tests used seed base 9000).
+
+| # | Change | GPT finding |
+|---|---|---|
+| 8 | Truth comes from the complete planted transition law. Each t-1 partner gets P(tie at t+h) whatever its status at t: retention if tied, formation if not. The density controller p0 is recomputed from the edited graph, so an intervention moves p0 too (Jared's choice). | Dissolution was applied to partners already untied, and p0 was ignored |
+| 9 | Truth is horizon matched. h = 1 is exact. For h > 1, h-1 steps are simulated with common random numbers in both arms (200 paths), then the exact last-step probabilities are applied. | One-step truth was reused at h = 5 |
+| 10 | Because p0 reacts, nearly every candidate has nonzero truth. I1 therefore compares the bottom and top terciles of truth, instead of truth < 0 vs truth = 0. A cell is usable if it has >= 15 candidates, truth varies, and its metrics are finite. | (follows from 8) |
+| 11 | Calibration is out of sample. Encoder and GRU are refit at origins t-10 and t-5 on years <= b only (t-15 leaves too few years for the GRU in a 20-year world). | Calibration reused the final models |
+| 12 | Untrained-encoder control: the planted graph with the same pipeline but an untrained encoder (and untrained origin encoders). I2 must beat it. | Frozen or untrained message-passing control |
+| 13 | A rep is usable only if its planted, null and control metrics are finite. Every test needs >= 24 informative reps, or it FAILs. Denominators are always printed. | False PASS with 20 of 30 reps NaN |
+| 14 | I3 is reported only, using contrasts standardised by the SD of d within each world. | I3 compared different worlds |
+| 15 | Run manifest. Every rep must have seed == 2123 + rep, spec a2.1, one epoch setting, and the full cell set. Otherwise aggregation stops. | Mixed or stale outputs |
+
 ## Rules (all must pass at both h = 1 and h = 5)
 
-- **D0:** >= 80% of reps are usable.
-- **I1 (direction):** among usable reps, the share with rep mean (d on
-  truth<0 candidates minus d on truth = 0 candidates) < 0 has a Wilson 95%
-  lower bound >= 0.5.
-- **I2 (ranking beyond placebo):** the median rep rho is >= 0.2, AND a
-  one-sided paired Wilcoxon of (planted rho - null placebo rho) > 0 gives
-  p < 0.01.
-- **I3 (closure specificity):** a one-sided paired Wilcoxon of (planted
-  closure contrast - null closure contrast) < 0 gives p < 0.01.
+- **D0:** at least 24 of 30 reps are usable. A rep is usable when >= 2 of
+  its 3 planted cells are usable and its null and control values are finite.
+- **I1 (direction):** among usable reps (n >= 24), the share where the mean
+  d over the bottom truth tercile is below the mean d over the top tercile
+  has a Wilson 95% lower bound >= 0.5.
+- **I2 (ranking beyond placebo and beyond an untrained encoder):** all of
+  the following, with n >= 24:
+  - the median rep rho is >= 0.2;
+  - a one-sided paired Wilcoxon of (planted rho - null placebo rho) > 0 gives p < 0.01;
+  - a one-sided paired Wilcoxon of (planted rho - untrained-control rho) > 0 gives p < 0.01.
 
 **Reported only:**
 
+- I3, the closure contrast (standardised and raw, planted vs null);
 - the union statistic and its excess over the heuristic;
-- the cell-level median rho, for comparison with the original;
+- the number of reps with an invalid calibration;
 - i = 4 and h = 10.
 
 ## Decision rule for the paper

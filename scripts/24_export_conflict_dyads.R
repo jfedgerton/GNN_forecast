@@ -11,7 +11,10 @@
 #   contig                        direct contiguity (land or <= 400 miles water)
 #   lcapdist                      log capital distance
 #   cinc_ratio                    max(cinc) / (cinc1 + cinc2)  (power preponderance)
-#   alliance                      any COW alliance (defense, neutrality, entente)
+#   alliance                      any ATOP alliance (defense, offense, neutrality,
+#                                 non-aggression, consultation). GPT audit fix: add_cow_alliance()
+#                                 is disabled in peacesciencer 1.2.0, and the GNN alliance layers
+#                                 are ATOP (script 03b), so ATOP keeps the definitions consistent.
 #   joint_dem                     both v2x_polyarchy >= 0.5
 #   major                         at least one COW major power
 #   peaceyrs                      years since the dyad's last MID onset (or since 1946)
@@ -32,11 +35,12 @@ dy <- create_dyadyears(system = "cow", directed = FALSE, subset_years = 1946:201
   add_contiguity() %>%
   add_capital_distance() %>%
   add_nmc() %>%
-  add_cow_alliance() %>%
+  add_atop_alliance() %>%
   add_democracy() %>%
   add_cow_majors()
 
 stopifnot(all(c("gmlmidonset", "gmlmidongoing") %in% names(dy)))
+stopifnot(all(c("atop_defense", "atop_offense", "atop_neutral", "atop_nonagg", "atop_consul") %in% names(dy)))
 dy <- dy %>%
   transmute(
     year, ccode1 = as.integer(ccode1), ccode2 = as.integer(ccode2),
@@ -44,7 +48,8 @@ dy <- dy %>%
     contig = as.integer(conttype %in% 1:5),
     lcapdist = log1p(capdist),
     cinc_ratio = pmax(cinc1, cinc2) / (cinc1 + cinc2),
-    alliance = as.integer(pmax(cow_defense, cow_neutral, cow_entente, na.rm = TRUE) > 0),
+    alliance = as.integer(pmax(atop_defense, atop_offense, atop_neutral, atop_nonagg, atop_consul,
+                               na.rm = TRUE) > 0),
     joint_dem = as.integer(v2x_polyarchy1 >= 0.5 & v2x_polyarchy2 >= 0.5),
     major = as.integer(cowmaj1 == 1 | cowmaj2 == 1)
   ) %>%

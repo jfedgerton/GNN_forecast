@@ -130,3 +130,28 @@ def test_drop_zeroes_toggled_dyads_only():
     dr = outcomes_from_P(Pu, Pl, spec, drop=D)
     assert np.isclose(float(base["exp_degree"][0] - dr["exp_degree"][0]),
                       float(Pu[pos[f], pos[x]]))
+
+
+def test_eigvec_star_hub_and_nan():
+    """GPT audit: power iteration returned equal centralities on a star."""
+    from gnn_forecast.tie_outcomes import _eigvec
+    P = torch.tensor([[0., 1., 1.], [1., 0., 0.], [1., 0., 0.]], dtype=torch.float64)
+    v = _eigvec(P)
+    np.testing.assert_allclose(v.numpy(), [1 / np.sqrt(2), 0.5, 0.5], atol=1e-10)
+    Pn = P.clone(); Pn[0, 1] = float("nan")
+    assert torch.isnan(_eigvec(torch.stack([P, Pn]))[1]).all()
+    assert not torch.isnan(_eigvec(torch.stack([P, Pn]))[0]).any()
+
+
+def test_invalid_calibration_gives_nan_outcomes():
+    from gnn_forecast.tie_outcomes import Calibration, Logit1D, validate_calibration
+    ds, z, _ = _world()
+    mem = sorted(member_indices(ds, ds.years[-1]))
+    f = ds.ccode_to_idx[CC0 + 30]
+    good = fit_calibration(z, ds, mem)
+    spec = build_spec(ds, [f], good)
+    bad = validate_calibration(Calibration(union=Logit1D(0.0, -1.0, 1.0), auc_union=0.4))
+    assert not bad.valid and "slope" in bad.reason
+    Pu, Pl = prob_matrices(z, bad, mem, spec.focal_pos)
+    o = outcomes_from_P(Pu, Pl, spec)
+    assert all(torch.isnan(v).all() for v in o.values())

@@ -105,7 +105,7 @@ def test_greedy_path_monotone(world):
     adj = layer_adjacency(ds, ds.years[-1])
     pool = [(ln, min(f, int(x)), max(f, int(x)), "remove") for ln, A_ in adj.items()
             for x in np.flatnonzero(A_[f])][:8]
-    p = greedy_select(enc, gru, ds, feats.by_year, pool, fa, 5, k_max=3, horizon=1,
+    p = greedy_select(enc, gru, ds, feats.by_year, pool, fa, 5, k_max=3, horizon=0,
                       stat="neg_exp_degree")
     assert 1 <= len(p) <= 3
     assert (np.diff(p.objective.values) > 0).all()

@@ -63,3 +63,59 @@ Other checks:
   - gate amendment 2 (`hpc/v4/15`);
   - conflict scripts 24, then 14, then 14b;
   - ranking sweep (`hpc/v4/12`, then 12b).
+
+---
+
+# GPT audit round (2026-11-28 afternoon): findings and fixes
+
+Jared approved every recommendation from the triage:
+
+- calibration option A;
+- the density controller reacts to the intervention;
+- I3 is reported only, with an untrained-encoder control;
+- push the audit branch.
+
+| # | GPT finding | Fix | Where |
+|---|---|---|---|
+| G1 | `add_cow_alliance()` is disabled in peacesciencer 1.2.0 (blocker) | `add_atop_alliance()`, with an assert on the ATOP columns. This matches the ATOP-based GNN alliance layers | script 24 |
+| G2 | Calibration was not out of sample, because the final GRU and encoder were reused | `fit_oos_calibrations`. Encoder and GRU are refit at origins t-15, t-10 and t-5 on years <= b, and node features are standardised on years <= b. Rollouts from b are scored against realised ties at b+h. Scores are standardised per model and horizon, then mapped to the final model's baseline score scale (`rescale_calibrations`). The latest origin is held out, and the report gives its AUC, calibration intercept and slope, and Brier score. This is the default in the sweep (script 18), pilot (21) and set-level runs (27), which write `*_oos_calibration.csv`. The old per-horizon fit is kept as a legacy option labelled in-sample | `tie_outcomes.py`, `oos_real.py`, scripts 18/21/27 |
+| G3 | A negative slope only warned | `validate_calibration`: a horizon is INVALID if its slope is <= 0, its AUC is <= 0.5, or the fit did not converge. All tie outcomes are then NaN at that horizon, so it drops out of ranking and aggregation. A layer logit with slope <= 0 or no convergence is dropped at that horizon only | `tie_outcomes.py` |
+| G4 | The heuristic and the GNN used different layer universes | `outcome_layers()` defines one universe (layers observed in every year of [t-15, t]). It is used for calibration targets, partner sets and the heuristic | `tie_outcomes.py`, `heuristic_baseline.py` |
+| G5 | Simulation truth was wrong | Truth now comes from the full planted law, with the density controller recomputed on the edited graph. It is horizon matched (exact at h = 1, Monte Carlo with common random numbers for h > 1) | `simulation_indirect.truth_effects` |
+| G6 | Gate gave a false PASS with NaN reps | A rep is usable only with finite planted, null and control metrics. Each test needs n >= 24 | script 23 |
+| G7 | I3 comparability | I3 is reported only and standardised. I2 must also beat an untrained-encoder control | `simulation_indirect.py`, script 23 |
+| G8 | Eigenvector two-cycle | `torch.linalg.eigh`, which returns the Perron vector. NaN input gives NaN | `tie_outcomes._eigvec` |
+| G9 | No run manifest | Aggregation checks that seed == seed_base + rep, a single spec and epoch setting, and the full cell set | script 23 |
+| G10 | PR-AUC depended on ties in the scores | Average precision is now computed at distinct thresholds | script 26 |
+| G11 | Coverage endpoint was the last onset year | It is now the last year with a non-missing onset value. A `GML_COVERAGE_END` override is available, and yearly onset and NA counts are printed | script 26 |
+
+Also fixed while doing this work:
+
+- A layer dropped at one horizon used to remove it at every horizon (`prob_matrices_by_h`).
+- `exp_deg_pct` returned 0 instead of NaN on an invalid horizon.
+
+**Cost.** Out-of-sample calibration adds 3 encoder and GRU trainings per member on real data, and 2 per world in the gate. The Roar job time limits were raised accordingly:
+
+| Job | Old limit | New limit |
+|---|---|---|
+| 12 | 1 day | 2 days |
+| 13 | 6 h | 18 h |
+| 15 | 12 h | 24 h |
+| 16b | 1 day | 2 days |
+
+The gate smoke test (seed base 9000, 10 epochs) takes about 40 s per rep.
+
+**Tests.** 81 passed, 3 skipped. New tests cover:
+
+- full-law truth: exact at h = 1, formation for untied partners, nonzero truth through the controller, and a reproducible Monte Carlo;
+- the rep-level verdict, including 20 of 30 NaN reps failing D0 and I2;
+- a control as good as the trained encoder failing I2;
+- the manifest rejecting a wrong seed or missing cells;
+- the eigenvector of a star graph, and NaN handling;
+- an invalid calibration giving NaN outcomes;
+- the out-of-sample plumbing (the sweep refuses to run without the calibrations).
+
+**Still not run here.**
+
+- R scripts 24 and 26, because there is no R in the container. GPT parsed both, and ran script 26 on a fixture.
+- Any real-data run.

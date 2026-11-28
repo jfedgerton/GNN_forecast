@@ -6,7 +6,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --job-name=gnn_16b_set_eval
 #SBATCH --mem=48G
-#SBATCH --time=1-00:00:00
+#SBATCH --time=2-00:00:00
 #SBATCH --array=0-9
 #SBATCH --output=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/logs/v4_16b_set_eval_%A_%a.out
 #SBATCH --error=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/logs/v4_16b_set_eval_%A_%a.err

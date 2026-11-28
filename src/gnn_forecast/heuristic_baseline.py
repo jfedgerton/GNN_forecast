@@ -22,7 +22,7 @@ import torch
 from scipy.optimize import minimize
 
 from gnn_forecast.diagnostic_v3 import MultiplexTemporalDataset, member_indices
-from gnn_forecast.tie_outcomes import layer_adjacency, union_adjacency
+from gnn_forecast.tie_outcomes import layer_adjacency, outcome_layers, union_adjacency
 
 
 def dyad_features(adj_layers: Dict[str, np.ndarray], mem: np.ndarray) -> np.ndarray:
@@ -69,11 +69,10 @@ class HeuristicTieModel:
         # Audit fix: only layers observed in EVERY year of [t-lookback, t], so
         # a layer that ends early does not look like mass dissolution and
         # layer_count means the same thing in training and prediction.
+        # GPT audit fix: the SAME layer universe as the GNN outcomes and
+        # calibration targets (tie_outcomes.outcome_layers).
         yrs = [y for y in dataset.years if y >= self.t - lookback]
-        self.layers = [ln for ln in dataset.layer_names
-                       if all(dataset.snapshots[y].layer_mask.get(ln, False) for y in yrs)]
-        if not self.layers:
-            raise ValueError("no layer is observed throughout the heuristic training window")
+        self.layers = outcome_layers(dataset, lookback)
         adj = {y: {k: v for k, v in layer_adjacency(dataset, y).items() if k in self.layers}
                for y in yrs}
         for h in horizons:

@@ -14,13 +14,20 @@ pair). At h = 0 we fit, on the BASELINE encoded year t,
 over all member pairs (s = SD of the scores), for the union graph and per
 layer. For h > 0 a year-t fit is NOT a probability at t+h (the GRU drifts:
 both audits showed mean P moving away from realised density with h), so
-fit_horizon_calibrations() fits a separate logit per horizon on
-WALK-FORWARD forecasts: GRU rollouts from windows ending at y, scored
-against the realised ties at y+h, for y = t-15 .. t-h. Outputs are then
-h-step tie probabilities on the same footing as the heuristic baseline.
-Each fit is held fixed for edited and baseline embeddings, so only the
-embeddings move. calibration="year_t" reproduces the original behaviour
-(used by the indirect-effects simulation check).
+the default is fit_oos_calibrations() (GPT audit fix, approved by Jared
+2026-11-28): the encoder and GRU are REFIT at origins b (t-15, t-10, t-5 on
+real data) on years <= b only, with node features standardised on years
+<= b; their rollouts from the window ending at b are scored against the
+realised ties at b+h <= t. Scores are standardised within each model and
+horizon, so the fit transfers to the final model through its own baseline
+score scale (rescale_calibrations). The latest origin is also held out to
+report out-of-sample AUC, calibration slope/intercept and Brier.
+fit_horizon_calibrations() (final models reused, so NOT out of sample) and
+calibration="year_t" are kept as labelled legacy options.
+Every calibration passes validate_calibration(): a horizon with slope <= 0,
+AUC <= 0.5 or a failed fit is INVALID and its tie outcomes are NaN. All tie
+outcomes, calibration targets and the heuristic use one layer universe,
+outcome_layers() (layers observed in every year of [t-15, t]).
 
 Outcomes (per focal state f; members = COW members at t)
 --------------------------------------------------------
@@ -78,13 +85,15 @@ class Logit1D:
     a: float
     b: float
     s: float
+    m: float = 0.0            # score centre (standardised calibrations, see fit_oos_calibrations)
+    converged: bool = True
 
     def __call__(self, score: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self.a + self.b * score / self.s)
+        return torch.sigmoid(self.a + self.b * (score - self.m) / self.s)
 
 
-def _fit_logit(score: np.ndarray, y: np.ndarray, s: float) -> Logit1D:
-    x = score / s
+def _fit_logit(score: np.ndarray, y: np.ndarray, s: float, m: float = 0.0) -> Logit1D:
+    x = (score - m) / s
 
     def nll(p):
         eta = p[0] + p[1] * x
@@ -95,8 +104,10 @@ def _fit_logit(score: np.ndarray, y: np.ndarray, s: float) -> Logit1D:
         return np.array([r.sum(), (r * x).sum()])
 
     p0 = np.array([np.log((y.mean() + 1e-6) / (1 - y.mean() + 1e-6)), 0.0])
-    p = minimize(nll, p0, jac=grad, method="BFGS").x
-    return Logit1D(float(p[0]), float(p[1]), float(s))
+    r = minimize(nll, p0, jac=grad, method="BFGS")
+    p = r.x
+    ok = bool(r.success) and bool(np.all(np.isfinite(p)))
+    return Logit1D(float(p[0]), float(p[1]), float(s), float(m), ok)
 
 
 @dataclass
@@ -104,6 +115,53 @@ class Calibration:
     union: Logit1D
     layers: Dict[str, Logit1D] = field(default_factory=dict)
     auc_union: float = float("nan")
+    valid: bool = True
+    reason: str = ""
+    layers_dropped: List[str] = field(default_factory=list)
+
+
+def validate_calibration(cal: Calibration) -> Calibration:
+    """GPT-audit policy for every calibration. The horizon is INVALID (all
+    tie outcomes NaN there, so it drops out of ranking and aggregation) if
+    the union slope is <= 0, the fit did not converge, or the union AUC is
+    <= 0.5. A layer logit with slope <= 0 or no convergence is dropped
+    (its p_layer outcome becomes NaN). Reasons are recorded."""
+    why = []
+    if not cal.union.converged:
+        why.append("union fit did not converge")
+    if not (cal.union.b > 0):
+        why.append(f"union slope {cal.union.b:.3f} <= 0")
+    if not (cal.auc_union > 0.5):
+        why.append(f"union AUC {cal.auc_union:.3f} <= 0.5")
+    if why:
+        cal.valid = False; cal.reason = "; ".join(why)
+    for ln in list(cal.layers):
+        f = cal.layers[ln]
+        if not f.converged or not (f.b > 0):
+            cal.layers.pop(ln); cal.layers_dropped.append(ln)
+    return cal
+
+
+def outcome_layers(dataset: MultiplexTemporalDataset, lookback: int = 15) -> List[str]:
+    """The ONE layer universe for every tie outcome, calibration target and
+    the heuristic baseline (GPT audit fix): layers observed in every year of
+    [t - lookback, t]. A layer that starts or ends inside the window would
+    look like mass formation or dissolution."""
+    t = dataset.years[-1]
+    yrs = [y for y in dataset.years if y >= t - lookback]
+    out = [ln for ln in dataset.layer_names
+           if all(dataset.snapshots[y].layer_mask.get(ln, False) for y in yrs)]
+    if not out:
+        raise ValueError(f"no layer is observed in every year of [{t - lookback}, {t}]")
+    return out
+
+
+def _auc(sc: np.ndarray, y: np.ndarray) -> float:
+    from scipy.stats import rankdata
+    r = rankdata(sc); n1 = y.sum(); n0 = len(y) - n1
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    return float((r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
 
 
 def layer_adjacency(dataset: MultiplexTemporalDataset, year: int) -> Dict[str, np.ndarray]:
@@ -135,7 +193,8 @@ def fit_calibration(z_t: torch.Tensor, dataset: MultiplexTemporalDataset,
     """Fit on the baseline encoded year t = dataset.years[-1]."""
     t = dataset.years[-1]
     mem = np.asarray(sorted(members))
-    adj = layer_adjacency(dataset, t)
+    keep = set(outcome_layers(dataset))
+    adj = {k: v for k, v in layer_adjacency(dataset, t).items() if k in keep}
     U = union_adjacency(adj, dataset.num_nodes)
     zm = z_t[mem].double().numpy()
     S = zm @ zm.T
@@ -147,12 +206,10 @@ def fit_calibration(z_t: torch.Tensor, dataset: MultiplexTemporalDataset,
         yl = A[np.ix_(mem, mem)][iu]
         if yl.sum() > 0:
             cal.layers[ln] = _fit_logit(sc, yl, s)
-    # in-sample AUC of the union fit (Mann-Whitney), reported only
-    from scipy.stats import rankdata
-    r = rankdata(sc); n1 = yu.sum(); n0 = len(yu) - n1
-    if n1 > 0 and n0 > 0:
-        cal.auc_union = float((r[yu == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
-    return cal
+    # in-sample AUC of the union fit (Mann-Whitney), reported only. h = 0 is
+    # DESCRIPTIVE (the encoder was trained on year t), not a forecast.
+    cal.auc_union = _auc(sc, yu)
+    return validate_calibration(cal)
 
 
 def _scores_targets(z: torch.Tensor, mem: np.ndarray, adj: Dict[str, np.ndarray],
@@ -179,7 +236,7 @@ def fit_horizon_calibrations(emb: Dict[int, torch.Tensor], gru, dataset: Multipl
     from gnn_forecast.isolation_ranking import rollout_batched
     from scipy.stats import rankdata
     t = dataset.years[-1]
-    layers_t = [ln for ln in dataset.layer_names if dataset.snapshots[t].layer_mask.get(ln, False)]
+    layers_t = outcome_layers(dataset)
     H = max(horizons)
     rolls = {}
     for y in range(t - lookback, t):
@@ -210,16 +267,12 @@ def fit_horizon_calibrations(emb: Dict[int, torch.Tensor], gru, dataset: Multipl
             v = np.concatenate(yl[ln]); ok = ~np.isnan(v)
             if ok.sum() and v[ok].sum() > 0:
                 cal.layers[ln] = _fit_logit(sc[ok], v[ok], sd)
-        r = rankdata(sc); n1 = yu.sum(); n0 = len(yu) - n1
-        if n1 > 0 and n0 > 0:
-            cal.auc_union = float((r[yu == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
-        if cal.union.b <= 0:
-            # a forecast score that does not rank future ties (AUC <= 0.5)
-            # would invert P; flag it loudly rather than silently using it
+        cal.auc_union = _auc(sc, yu)
+        validate_calibration(cal)
+        if not cal.valid:
             import warnings
-            warnings.warn(f"horizon {h}: walk-forward calibration slope {cal.union.b:.3f} <= 0 "
-                          f"(AUC {cal.auc_union:.3f}); tie outcomes at this horizon are not "
-                          "interpretable", RuntimeWarning)
+            warnings.warn(f"horizon {h}: calibration INVALID ({cal.reason}); tie outcomes are NaN "
+                          "at this horizon", RuntimeWarning)
         cals[h] = cal
     return cals
 
@@ -228,11 +281,17 @@ def prob_matrices_by_h(z: torch.Tensor, cals: Sequence[Calibration], members: Se
                        focal_pos: Sequence[int]) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """z: [..., nH, N, D] with one calibration per horizon slot. Returns
     P_union [..., nH, M, M] and {layer: [..., nH, F, M]} (layers present in
-    every calibration)."""
+    any calibration; NaN in slots whose calibration dropped the layer)."""
     outs = [prob_matrices(z.select(-3, k), c, members, focal_pos) for k, c in enumerate(cals)]
     Pu = torch.stack([o[0] for o in outs], dim=-3)
-    common = set.intersection(*[set(o[1]) for o in outs]) if outs else set()
-    Pl = {ln: torch.stack([o[1][ln] for o in outs], dim=-3) for ln in sorted(common)}
+    # a layer dropped at one horizon is NaN at that horizon only (it used to
+    # drop the layer at every horizon)
+    every = sorted(set().union(*[set(o[1]) for o in outs])) if outs else []
+    Pl = {}
+    for ln in every:
+        ref = next(o[1][ln] for o in outs if ln in o[1])
+        Pl[ln] = torch.stack([o[1][ln] if ln in o[1] else torch.full_like(ref, float("nan"))
+                              for o in outs], dim=-3)
     return Pu, Pl
 
 
@@ -249,6 +308,11 @@ def prob_matrices(z: torch.Tensor, cal: Calibration, members: Sequence[int],
     zm = z.index_select(-2, mem).double()
     S = zm @ zm.transpose(-1, -2)
     eye = torch.eye(len(mem), dtype=torch.bool)
+    if not cal.valid:          # invalid horizon: every tie outcome is NaN
+        fpn = len(list(focal_pos))
+        nan = torch.full(S.shape, float("nan"), dtype=S.dtype)
+        return nan, {ln: torch.full(S.shape[:-2] + (fpn, len(mem)), float("nan"), dtype=S.dtype)
+                     for ln in cal.layers}
     Pu = cal.union(S).masked_fill(eye, 0.0)
     fp = torch.as_tensor(list(focal_pos), dtype=torch.long)
     Sf = S.index_select(-2, fp)
@@ -280,7 +344,8 @@ def build_spec(dataset: MultiplexTemporalDataset, focal_idx: Sequence[int],
         raise ValueError(f"focal nodes not members at t={t}: {missing}")
     fpos = [pos[f] for f in focal_idx]
     mem = np.asarray(members)
-    adj = layer_adjacency(dataset, py)
+    keep = set(outcome_layers(dataset))
+    adj = {k: v for k, v in layer_adjacency(dataset, py).items() if k in keep}
     U = union_adjacency(adj, dataset.num_nodes)[np.ix_(mem, mem)]
     partners = torch.as_tensor(U[fpos] > 0)
     pl = {ln: torch.as_tensor(A[np.ix_(mem, mem)][fpos] > 0)
@@ -301,17 +366,19 @@ def _masked_mean(P_f: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return torch.where(den > 0, (P_f * m).sum(-1) / den.clamp(min=1), torch.full_like(den, float("nan")))
 
 
-def _eigvec(P: torch.Tensor, iters: int = 100) -> torch.Tensor:
-    """Batched power iteration on symmetric non-negative [..., M, M]."""
-    M = P.size(-1)
-    v = torch.full(P.shape[:-1], 1.0 / np.sqrt(M), dtype=P.dtype)
-    for _ in range(iters):
-        v2 = (P @ v.unsqueeze(-1)).squeeze(-1)
-        v2 = v2 / torch.linalg.vector_norm(v2, dim=-1, keepdim=True).clamp(min=1e-12)
-        if torch.allclose(v2, v, atol=1e-10):
-            v = v2; break
-        v = v2
-    return v
+def _eigvec(P: torch.Tensor) -> torch.Tensor:
+    """Leading eigenvector of symmetric non-negative [..., M, M] by
+    symmetric eigendecomposition (GPT audit fix: power iteration returned an
+    unconverged two-cycle on bipartite-like graphs). Sign fixed to the
+    non-negative Perron vector. NaN input (invalid horizon) gives NaN."""
+    bad = torch.isnan(P).flatten(-2).any(-1)
+    Ps = torch.where(bad[..., None, None], torch.zeros_like(P), P)
+    Ps = 0.5 * (Ps + Ps.transpose(-1, -2))
+    _, V = torch.linalg.eigh(Ps)
+    v = V[..., -1]
+    v = v * torch.where(v.sum(-1, keepdim=True) < 0, -1.0, 1.0).to(v.dtype)
+    v = v.abs()
+    return torch.where(bad[..., None], torch.full_like(v, float("nan")), v)
 
 
 def outcomes_from_P(Pu: torch.Tensor, Pl: Dict[str, torch.Tensor], spec: OutcomeSpec,
@@ -333,7 +400,8 @@ def outcomes_from_P(Pu: torch.Tensor, Pl: Dict[str, torch.Tensor], spec: Outcome
     deg_all = Pu.sum(-1)                                           # [..., M]
     deg_f = deg_all.index_select(-1, fp)                           # [..., F]
     out["exp_degree"] = deg_f
-    out["exp_deg_pct"] = (deg_all.unsqueeze(-2) < deg_f.unsqueeze(-1)).to(Pu.dtype).mean(-1) * 100
+    pct = (deg_all.unsqueeze(-2) < deg_f.unsqueeze(-1)).to(Pu.dtype).mean(-1) * 100
+    out["exp_deg_pct"] = torch.where(torch.isnan(deg_f), torch.full_like(pct, float("nan")), pct)
     v = _eigvec(Pu)
     out["eig_cal"] = v.index_select(-1, fp) * np.sqrt(Pu.size(-1))
     out["p_majors"] = _masked_mean(Pf, spec.majors if exclude is None else spec.majors & ~exclude)
@@ -425,3 +493,112 @@ def mechanical_P(Pu: torch.Tensor, Pl: Dict[str, torch.Tensor],
             i, j = pos[a], pos[b]
             Pu[..., i, j] = 0.0; Pu[..., j, i] = 0.0
     return Pu, Pl
+
+
+# ---------------------------------------------------------------
+# Out-of-sample calibration (GPT audit fix, approved 2026-11-28)
+# ---------------------------------------------------------------
+
+def fit_oos_calibrations(origin_rolls: Dict[int, torch.Tensor], dataset: MultiplexTemporalDataset,
+                         horizons: Sequence[int]):
+    """origin_rolls: {b: [H, N, D]} rollouts of models trained ONLY on years
+    <= b, from the window ending at b. For each h, pools member pairs (at b
+    and b+h) over origins with b + h <= t; scores are z-standardised within
+    each (origin, h), so the logit is in standard units (m = 0, s = 1).
+    Validation: when >= 2 origins exist for h, refit on all but the latest
+    origin and score the latest (out-of-sample AUC, calibration intercept
+    and slope, Brier, mean P vs realised rate). Returns (cals, report)."""
+    import pandas as pd
+    t = dataset.years[-1]
+    layers = outcome_layers(dataset)
+    cals, rep_rows = {}, []
+    for h in horizons:
+        if h <= 0:
+            continue
+        per = []
+        for b in sorted(origin_rolls):
+            if b + h > t:
+                continue
+            adj = layer_adjacency(dataset, b + h)
+            mem = np.asarray(sorted(set(member_indices(dataset, b)) & set(member_indices(dataset, b + h))))
+            sc, yu, yl = _scores_targets(origin_rolls[b][h - 1], mem, adj, layers)
+            sc = (sc - sc.mean()) / (sc.std() or 1.0)
+            per.append((b, sc, yu, yl))
+        if not per:
+            cals[h] = Calibration(union=Logit1D(0.0, 0.0, 1.0, 0.0, False), valid=False,
+                                  reason=f"no origin with b + {h} <= t")
+            rep_rows.append(dict(horizon=h, n_origins=0, valid=False, reason=cals[h].reason))
+            continue
+        sc = np.concatenate([p[1] for p in per]); yu = np.concatenate([p[2] for p in per])
+        cal = Calibration(union=_fit_logit(sc, yu, 1.0, 0.0))
+        for ln in layers:
+            v = np.concatenate([p[3].get(ln, np.full(len(p[1]), np.nan)) for p in per])
+            ok = ~np.isnan(v)
+            if ok.sum() and v[ok].sum() > 0:
+                cal.layers[ln] = _fit_logit(sc[ok], v[ok], 1.0, 0.0)
+        cal.auc_union = _auc(sc, yu)
+        validate_calibration(cal)
+        row = dict(horizon=h, n_origins=len(per), origins=" ".join(str(p[0]) for p in per),
+                   n_pairs=len(sc), auc_pooled=cal.auc_union, slope=cal.union.b,
+                   intercept=cal.union.a, valid=cal.valid, reason=cal.reason,
+                   layers_dropped=" ".join(cal.layers_dropped))
+        if len(per) >= 2:
+            tr = per[:-1]; te = per[-1]
+            f = _fit_logit(np.concatenate([p[1] for p in tr]), np.concatenate([p[2] for p in tr]), 1.0)
+            p_te = 1.0 / (1.0 + np.exp(-(f.a + f.b * te[1])))
+            lg = np.log(np.clip(p_te, 1e-9, 1 - 1e-9) / np.clip(1 - p_te, 1e-9, 1))
+            cs = _fit_logit(lg, te[2], 1.0)
+            row.update(holdout_origin=te[0], holdout_auc=_auc(te[1], te[2]),
+                       holdout_cal_intercept=cs.a, holdout_cal_slope=cs.b,
+                       holdout_brier=float(np.mean((p_te - te[2]) ** 2)),
+                       holdout_mean_p=float(p_te.mean()), holdout_rate=float(te[2].mean()))
+        rep_rows.append(row)
+        cals[h] = cal
+    return cals, pd.DataFrame(rep_rows)
+
+
+def rescale_calibrations(cals: Dict[int, Calibration], base_roll: torch.Tensor,
+                         members: Sequence[int]) -> Dict[int, Calibration]:
+    """Map standardised-unit calibrations onto a model's own score scale:
+    centre and SD of ITS baseline forecast scores over member pairs at each
+    h (base_roll [H, N, D]). Fixed from the baseline, so counterfactual
+    embeddings are scored on the same scale."""
+    from copy import deepcopy
+    mem = np.asarray(sorted(members)); iu = np.triu_indices(len(mem), 1)
+    out = {}
+    for h, c in cals.items():
+        zm = base_roll[h - 1][mem].double().numpy()
+        S = (zm @ zm.T)[iu]
+        m, s = float(S.mean()), float(S.std()) or 1.0
+        c2 = deepcopy(c)
+        c2.union = Logit1D(c.union.a, c.union.b, s, m, c.union.converged)
+        c2.layers = {ln: Logit1D(f.a, f.b, s, m, f.converged) for ln, f in c.layers.items()}
+        out[h] = c2
+    return out
+
+
+def train_origin_rollouts(dataset: MultiplexTemporalDataset, origins: Sequence[int], H: int,
+                          seq_len: int, train_encoder, features_for, gru_epochs: int, seed: int,
+                          verbose: bool = False) -> Dict[int, torch.Tensor]:
+    """For each origin b: features standardised on years <= b
+    (features_for(b) -> {year: [N, F]}), an encoder trained on years <= b
+    (train_encoder(b, feats) -> encoder), a GRU trained on that encoder's
+    embeddings of years <= b, and its rollout [H, N, D] from the window
+    ending at b. Nothing after b enters any of the fitted parameters."""
+    from gnn_forecast.feature_intervention import encode_history
+    from gnn_forecast.forecast_v3 import train_gru
+    from gnn_forecast.isolation_ranking import rollout_batched
+    out = {}
+    for b in origins:
+        feats_b = features_for(b)
+        torch.manual_seed(seed)
+        enc_b = train_encoder(b, feats_b).eval()
+        emb = encode_history(enc_b, dataset, feats_b)
+        emb_b = {y: e for y, e in emb.items() if y <= b}
+        gru_b, _ = train_gru(emb_b, seq_len=seq_len, num_epochs=gru_epochs, seed=seed, verbose=False)
+        win = torch.stack([emb_b[y] for y in range(b - seq_len + 1, b + 1)], 0)
+        with torch.no_grad():
+            out[b] = rollout_batched(gru_b.eval(), win.unsqueeze(0), H)[0].cpu()
+        if verbose:
+            print(f"  origin {b}: encoder + GRU trained on years <= {b}", flush=True)
+    return out

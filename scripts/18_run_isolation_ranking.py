@@ -69,6 +69,11 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--tag", default="member")
+    ap.add_argument("--calibration", choices=["oos", "per_horizon"], default="oos",
+                    help="oos (default): refit encoder + GRU at origins t-k (GPT audit fix); "
+                         "per_horizon: legacy, final models reused (NOT out of sample)")
+    ap.add_argument("--oos-origins", default="15,10,5", help="origins as years back from t")
+    ap.add_argument("--origin-encoder-epochs", type=int, default=200)
     ap.add_argument("--out-dir", default="outputs/isolation_ranking")
     args = ap.parse_args()
 
@@ -123,7 +128,7 @@ def main() -> None:
     cfg = SweepConfig(focal_ccodes=focal,
                       windows=tuple(int(x) for x in args.windows.split(",")),
                       horizons=tuple(int(x) for x in args.horizons.split(",")),
-                      batch_size=args.batch_size)
+                      batch_size=args.batch_size, calibration=args.calibration)
     cand = build_candidates(dataset, focal, n_shared_per_layer=args.n_shared,
                             n_random_per_layer=args.n_random, seed=args.candidate_seed)
     cand.to_csv(out / f"{args.tag}_candidates.csv", index=False)
@@ -139,8 +144,17 @@ def main() -> None:
     if args.max_candidates:
         cand = cand.head(args.max_candidates)
     t1 = time.time()
+    oos = None
+    if args.calibration == "oos":
+        from gnn_forecast.oos_real import oos_calibrations_real
+        th = [h for h in cfg.horizons if h in cfg.tie_horizons]
+        oos, oos_rep = oos_calibrations_real(
+            dataset, Path(args.node_features), th,
+            origins_back=[int(x) for x in args.oos_origins.split(",")], seq_len=seq_len,
+            encoder_epochs=args.origin_encoder_epochs, gru_epochs=args.gru_epochs, seed=args.gru_seed)
+        oos_rep.to_csv(out / f"{args.tag}_oos_calibration.csv", index=False)
     long, audit = run_isolation_sweep(encoder, gru, dataset, feats.by_year, cand,
-                                      seq_len=seq_len, config=cfg)
+                                      seq_len=seq_len, config=cfg, oos_calibrations=oos)
     t2 = time.time()
     long.to_csv(out / f"{args.tag}_sweep_long.csv.gz", index=False)
     audit.to_csv(out / f"{args.tag}_audit.csv", index=False)

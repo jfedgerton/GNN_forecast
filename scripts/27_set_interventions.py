@@ -95,6 +95,11 @@ def main():
     ap.add_argument("--greedy-sets", default=None, help="greedy_sets.csv from --mode select")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--tag", default="member0")
+    ap.add_argument("--calibration", choices=["oos", "per_horizon"], default="oos",
+                    help="oos (default): refit encoder + GRU at origins t-k (GPT audit fix); "
+                         "per_horizon: legacy, final models reused (NOT out of sample)")
+    ap.add_argument("--oos-origins", default="15,10,5", help="origins as years back from t")
+    ap.add_argument("--origin-encoder-epochs", type=int, default=200)
     ap.add_argument("--out-dir", default="outputs/set_interventions")
     args = ap.parse_args()
     n = args.threads or (int(os.environ["OMP_NUM_THREADS"]) if os.environ.get("OMP_NUM_THREADS") else None)
@@ -106,6 +111,14 @@ def main():
     focal = [int(x) for x in args.focal.split(",")]
     fidx = [ds.ccode_to_idx[c] for c in focal if c in ds.ccode_to_idx]
     cache: dict = {}
+    if args.calibration == "oos":
+        from gnn_forecast.oos_real import oos_calibrations_real
+        hz_all = sorted({*[int(x) for x in args.horizons.split(",")], args.select_horizon} - {0})
+        cache["oos_cals"], oos_rep = oos_calibrations_real(
+            ds, Path(args.node_features), hz_all,
+            origins_back=[int(x) for x in args.oos_origins.split(",")], seq_len=seq_len,
+            encoder_epochs=args.origin_encoder_epochs, gru_epochs=args.gru_epochs, seed=args.gru_seed)
+        oos_rep.to_csv(out / f"{args.tag}_{args.mode}_oos_calibration.csv", index=False)
 
     if args.mode == "select":
         if not args.ranking:

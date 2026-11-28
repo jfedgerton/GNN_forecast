@@ -66,8 +66,8 @@ from gnn_forecast.forecast_v3 import EmbeddingGRU
 from gnn_forecast.heterogeneous_model import HeterogeneousEncoder
 from gnn_forecast.heuristic_baseline import HeuristicTieModel, apply_edits_adj, predict_many
 from gnn_forecast.tie_outcomes import (
-    build_spec, fit_calibration, fit_horizon_calibrations, layer_adjacency, outcome_names,
-    outcomes_from_P, prob_matrices_by_h, toggled_dyad_mask, toggled_partner_mask,
+    Calibration, build_spec, fit_calibration, fit_horizon_calibrations, layer_adjacency, outcome_names,
+    outcomes_from_P, prob_matrices_by_h, rescale_calibrations, toggled_dyad_mask, toggled_partner_mask,
 )
 
 SEED = 123
@@ -237,11 +237,13 @@ class SweepConfig:
     # Redesign part 2 (2026-11-28): calibrated tie-probability outcomes
     # (gnn_forecast.tie_outcomes), spillover only (toggled dyads dropped from
     # both arms), with the heuristic baseline. Computed at tie_horizons only
-    # (NaN elsewhere) to bound cost. calibration: "per_horizon" (walk-forward
-    # h-step probabilities; default) or "year_t" (gate as first specified).
+    # (NaN elsewhere) to bound cost. calibration: "oos" (default; GPT audit
+    # fix: calibrations from models refit at earlier origins, passed in as
+    # oos_calibrations, see tie_outcomes.fit_oos_calibrations), or the legacy
+    # "per_horizon" (final models reused: NOT out of sample) and "year_t".
     tie_outcomes: bool = True
     tie_horizons: Tuple[int, ...] = (1, 5, 10)
-    calibration: str = "per_horizon"
+    calibration: str = "oos"
 
 
 def _outcomes(z: torch.Tensor, members: List[int], focal_idx: List[int]):
@@ -273,8 +275,11 @@ def run_isolation_sweep(
     config: SweepConfig = SweepConfig(),
     device: Optional[torch.device] = None,
     verbose: bool = True,
+    oos_calibrations: Optional[Dict[int, "Calibration"]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Returns (long, audit).
+    """Returns (long, audit). oos_calibrations: {h: Calibration} in
+    standardised units from fit_oos_calibrations (required when
+    config.calibration == "oos").
 
     long : one row per candidate x window i x focal x horizon with
            delta_cd (raw), delta_cd_z (per-horizon baseline SD; used by the
@@ -324,7 +329,12 @@ def run_isolation_sweep(
             raise ValueError(f"no tie_horizons {config.tie_horizons} among horizons {hz}")
         tpos = np.array([hz.index(h) for h in thk])            # slots in hz
         cal_t = fit_calibration(base_win[-1], dataset, members_t)
-        if config.calibration == "per_horizon":
+        if config.calibration == "oos":
+            if oos_calibrations is None or any(h not in oos_calibrations for h in thk):
+                raise ValueError("calibration='oos' needs oos_calibrations for every tie horizon "
+                                 f"{thk} (tie_outcomes.fit_oos_calibrations)")
+            cals = rescale_calibrations({h: oos_calibrations[h] for h in thk}, base_roll, members_t)
+        elif config.calibration == "per_horizon":
             cals = fit_horizon_calibrations(base_emb, gru, dataset, thk, seq_len=seq_len)
         elif config.calibration == "year_t":
             cals = {h: cal_t for h in thk}
@@ -342,7 +352,8 @@ def run_isolation_sweep(
                    hm=hm, Ph_b=Ph_b, thk=thk, tpos=tpos, per_cand={})
         if verbose:
             print(f"  tie outcomes ({config.calibration}): AUC union by horizon "
-                  + ", ".join(f"h{h} {c.auc_union:.3f}" for h, c in zip(thk, cal_list))
+                  + ", ".join(f"h{h} {c.auc_union:.3f}{'' if c.valid else ' INVALID'}"
+                              for h, c in zip(thk, cal_list))
                   + f"; heuristic layers {hm.layers}")
 
     def _cand_heuristic(edits, ex, D):

@@ -51,15 +51,29 @@ roc_auc <- function(y, p) {
   if (n1 == 0 || n0 == 0) return(NA_real_)
   (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
 }
-pr_auc <- function(y, p) {          # average precision
-  o <- order(p, decreasing = TRUE); y <- y[o]
+pr_auc <- function(y, p) {
+  # average precision at DISTINCT score thresholds (GPT audit fix: tied
+  # scores no longer depend on row order). AP = sum_k (R_k - R_{k-1}) P_k
+  # over thresholds k in decreasing score order.
   if (sum(y) == 0) return(NA_real_)
-  sum((cumsum(y) / seq_along(y))[y == 1]) / sum(y)
+  th <- sort(unique(p), decreasing = TRUE)
+  tp <- sapply(th, function(s) sum(y[p >= s])); n <- sapply(th, function(s) sum(p >= s))
+  rec <- tp / sum(y); prec <- tp / n
+  sum(diff(c(0, rec)) * prec)
 }
 
 cd <- read_csv("data/processed/conflict_dyads.csv", show_col_types = FALSE)
-last_mid_year <- max(cd$year[cd$gmlmidonset == 1], na.rm = TRUE)
-cat("last year with a GML MID onset:", last_mid_year, "\n")
+# coverage endpoint = last year with a NON-MISSING onset value (GPT audit fix:
+# the last year with an onset would censor observed event-free years)
+last_mid_year <- max(cd$year[!is.na(cd$gmlmidonset)])
+# explicit coverage metadata wins if given (e.g. GML_COVERAGE_END=2014): if
+# peacesciencer fills post-coverage years with 0 rather than NA, the rule
+# above cannot see the end, so check the yearly counts printed below
+if (nzchar(Sys.getenv("GML_COVERAGE_END"))) last_mid_year <- as.integer(Sys.getenv("GML_COVERAGE_END"))
+print(cd %>% group_by(year) %>% summarise(onsets = sum(gmlmidonset, na.rm = TRUE),
+                                          n_na = sum(is.na(gmlmidonset))) %>% tail(10))
+cat("last year with GML MID coverage (non-missing onset):", last_mid_year, "\n")
+if (any(cd$year > last_mid_year)) cat("  years after coverage are NA and dropped from outcomes\n")
 
 # onset in y+1..y+h, computed within dyad; NA when the window passes the data
 onset_window <- function(df, h) {

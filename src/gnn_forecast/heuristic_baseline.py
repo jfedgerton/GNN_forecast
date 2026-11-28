@@ -66,8 +66,16 @@ class HeuristicTieModel:
         self.t = dataset.years[-1]
         self.members = np.asarray(sorted(member_indices(dataset, self.t)))
         self.coef: Dict[int, np.ndarray] = {}
-        adj = {y: layer_adjacency(dataset, y) for y in dataset.years
-               if y >= self.t - lookback}
+        # Audit fix: only layers observed in EVERY year of [t-lookback, t], so
+        # a layer that ends early does not look like mass dissolution and
+        # layer_count means the same thing in training and prediction.
+        yrs = [y for y in dataset.years if y >= self.t - lookback]
+        self.layers = [ln for ln in dataset.layer_names
+                       if all(dataset.snapshots[y].layer_mask.get(ln, False) for y in yrs)]
+        if not self.layers:
+            raise ValueError("no layer is observed throughout the heuristic training window")
+        adj = {y: {k: v for k, v in layer_adjacency(dataset, y).items() if k in self.layers}
+               for y in yrs}
         for h in horizons:
             Xs, ys = [], []
             for y in range(self.t - lookback, self.t - h + 1):
@@ -85,7 +93,7 @@ class HeuristicTieModel:
 
     def predict(self, adj_layers_t: Dict[str, np.ndarray], h: int) -> torch.Tensor:
         """P [M, M] (zero diagonal) over members at t from a graph at t."""
-        F = dyad_features(adj_layers_t, self.members)
+        F = dyad_features({k: v for k, v in adj_layers_t.items() if k in self.layers}, self.members)
         w = self.coef[h]
         P = 1.0 / (1.0 + np.exp(-(w[0] + F @ w[1:])))
         np.fill_diagonal(P, 0.0)
@@ -95,7 +103,7 @@ class HeuristicTieModel:
 def predict_many(model: HeuristicTieModel, adj_layers_t: Dict[str, np.ndarray],
                  horizons: Sequence[int]) -> torch.Tensor:
     """[len(horizons), M, M]; dyad features computed once."""
-    F = dyad_features(adj_layers_t, model.members)
+    F = dyad_features({k: v for k, v in adj_layers_t.items() if k in model.layers}, model.members)
     out = []
     for h in horizons:
         w = model.coef[h]

@@ -1,8 +1,12 @@
 """Indirect-effects simulation gate (pre-registered in
 docs/INDIRECT_GATE_PREREG.md, commit 0dbaa93, amended before any
-pre-registered run in docs/INDIRECT_GATE_PREREG_AMENDMENT.md; do not change
-worlds, focal choice, truth or statistic here without a new
-pre-registration).
+pre-registered run in docs/INDIRECT_GATE_PREREG_AMENDMENT.md, and
+re-specified on fresh seeds in docs/INDIRECT_GATE_AMENDMENT2.md after the
+audit (Jared's choice, 2026-11-28). Under amendment 2: seeds 2123-2152, the
+primary statistic is d_p_layer_L0 (layer-0 partners, matching the layer-0
+truth), calibration is the pipeline default (walk-forward per horizon), and
+the null world supplies a placebo correlation against the planted rule.
+Worlds, focal choice and truth are unchanged.
 """
 from __future__ import annotations
 
@@ -28,6 +32,8 @@ CC0 = 1000
 P0_INIT, P_NOISE, P_REDRAW = 0.12, 0.08, 0.05
 TARGET_DENSITY = 0.12
 CN_CAP = 6
+SEED_BASE = 2123          # amendment 2: fresh seeds 2123-2152 (rep 0-29)
+PRIMARY = "d_p_layer_L0"  # amendment 2: layer-0 statistic for a layer-0 truth
 
 
 def q_dissolve(cn):
@@ -159,20 +165,25 @@ class IndirectRow:
     i: int
     n_cand: int
     n_truth_neg: int
+    n_closure: int
     mean_d_truthneg: float
     mean_d_truth0: float
-    rho: float
+    rho: float                    # planted: vs truth; null: NaN (truth is 0)
+    rho_placebo: float            # vs the planted rule (null-world placebo)
     closure_contrast: float
-    rho_xheur: float
-    closure_contrast_xheur: float
     far_median_abs: float
     closure_median_abs: float
+    # reported only: the union statistic of the original registration
+    rho_union: float
+    closure_contrast_union: float
+    rho_union_xheur: float
 
 
 def run_replicate(rep: int, encoder_epochs: int = 60, gru_epochs: int = 100,
-                  horizons=(1, 5, 10), windows=(0, 4)) -> Tuple[List[IndirectRow], pd.DataFrame]:
+                  horizons=(1, 5, 10), windows=(0, 4), seed_base: int = SEED_BASE
+                  ) -> Tuple[List[IndirectRow], pd.DataFrame]:
     from scipy.stats import spearmanr
-    seed = 123 + rep
+    seed = seed_base + rep
     planted, null = simulate_layer0(seed)
     out, longs = [], []
     t = YEARS[-1]
@@ -187,7 +198,7 @@ def run_replicate(rep: int, encoder_epochs: int = 60, gru_epochs: int = 100,
         gru, _ = train_gru(emb, seq_len=5, num_epochs=gru_epochs, seed=seed, verbose=False)
         cand = bystander_candidates(ds, A_t, focal)
         cfg = SweepConfig(focal_ccodes=tuple(CC0 + f for f in focal), windows=windows,
-                          horizons=horizons)
+                          horizons=horizons, calibration="per_horizon")   # amendment 2
         long, _ = run_isolation_sweep(enc, gru, ds, feats.by_year, cand, seq_len=5,
                                       config=cfg, verbose=False)
         long = long[~long.touches_focal].copy()
@@ -204,27 +215,36 @@ def run_replicate(rep: int, encoder_epochs: int = 60, gru_epochs: int = 100,
                                for f, x, y in zip(fo, a, b)]
         long["far"] = [(int(x) not in P2[int(f)]) and (int(y) not in P2[int(f)])
                        for f, x, y in zip(fo, a, b)]
+        if PRIMARY not in long.columns:
+            raise RuntimeError(f"{PRIMARY} missing from the sweep output (layer L0 not calibrated)")
         long["d_xheur"] = long["d_p_partners"] - long["d_p_partners_heur"]
         longs.append(long)
+        D = PRIMARY
         for (f, h, i), g in long.groupby(["focal_ccode", "horizon", "i"]):
             tn = g[g.truth_planted_rule < 0]; t0 = g[g.truth_planted_rule == 0]
-            def _rho(col):
-                if world != "planted" or g["truth"].nunique() < 2:
+
+            def _rho(col, truth):
+                x = g[[col, truth]].dropna()
+                if len(x) < 3 or x[truth].nunique() < 2 or x[col].nunique() < 2:
                     return np.nan
-                return float(spearmanr(g[col], g["truth"])[0])
+                return float(spearmanr(x[col], x[truth])[0])
             cl = g[g.closure_pos]; ot = g[~g.closure_pos]
+
+            def _cc(col):
+                return float(cl[col].mean() - ot[col].mean()) if len(cl) and len(ot) else np.nan
             out.append(IndirectRow(
                 world=world, rep=rep, seed=seed, focal=int(f), horizon=int(h), i=int(i),
                 n_cand=len(g), n_truth_neg=int((g.truth_planted_rule < 0).sum()),
-                mean_d_truthneg=float(tn.d_p_partners.mean()) if len(tn) else np.nan,
-                mean_d_truth0=float(t0.d_p_partners.mean()) if len(t0) else np.nan,
-                rho=_rho("d_p_partners"),
-                closure_contrast=float(cl.d_p_partners.mean() - ot.d_p_partners.mean())
-                if len(cl) and len(ot) else np.nan,
-                rho_xheur=_rho("d_xheur"),
-                closure_contrast_xheur=float(cl.d_xheur.mean() - ot.d_xheur.mean())
-                if len(cl) and len(ot) else np.nan,
-                far_median_abs=float(g[g.far].d_p_partners.abs().median()) if g.far.any() else np.nan,
-                closure_median_abs=float(cl.d_p_partners.abs().median()) if len(cl) else np.nan,
+                n_closure=len(cl),
+                mean_d_truthneg=float(tn[D].mean()) if len(tn) else np.nan,
+                mean_d_truth0=float(t0[D].mean()) if len(t0) else np.nan,
+                rho=_rho(D, "truth") if world == "planted" else np.nan,
+                rho_placebo=_rho(D, "truth_planted_rule"),
+                closure_contrast=_cc(D),
+                far_median_abs=float(g[g.far][D].abs().median()) if g.far.any() else np.nan,
+                closure_median_abs=float(cl[D].abs().median()) if len(cl) else np.nan,
+                rho_union=_rho("d_p_partners", "truth") if world == "planted" else np.nan,
+                closure_contrast_union=_cc("d_p_partners"),
+                rho_union_xheur=_rho("d_xheur", "truth") if world == "planted" else np.nan,
             ))
     return out, pd.concat(longs, ignore_index=True)

@@ -42,8 +42,8 @@ from gnn_forecast.heterogeneous_model import HeterogeneousEncoder
 from gnn_forecast.isolation_ranking import rollout_batched, _layer_dyads
 from gnn_forecast.heuristic_baseline import HeuristicTieModel, apply_edits_adj, predict_many
 from gnn_forecast.tie_outcomes import (
-    build_spec, fit_calibration, layer_adjacency, mechanical_P, outcome_names,
-    outcomes_from_P, prob_matrices, toggled_partner_mask,
+    build_spec, fit_calibration, fit_horizon_calibrations, layer_adjacency, outcome_names,
+    outcomes_from_P, prob_matrices, toggled_dyad_mask, toggled_partner_mask,
 )
 
 SEED = 123
@@ -165,9 +165,13 @@ def run_pilot_scenarios(
 
     Returns (deltas, baseline). deltas: one row per scenario x horizon x
     measured focal x measure, with delta (cf - base) and n_edits_applied at t.
-    Tie measures (neg_p_partners, ...; positive = more isolated) also carry
-    delta_mech (only the toggled dyads change, applied at t) and delta_heur
-    (non-GNN heuristic tie model; NaN at h = 0); excess = delta - baseline.
+    Tie measures (neg_p_partners, ...; positive = more isolated) are
+    SPILLOVER only (audit fix): the scenario's toggled dyads are dropped from
+    both arms (excluded from partner/major means, zeroed in P). Calibration
+    is year-t at h = 0 and walk-forward per horizon for h > 0. delta_heur is
+    the heuristic tie model's spillover (NaN at h = 0); excess_heur = delta -
+    delta_heur. n_partners_left counts the focal state's untouched t-1
+    partners (p_partners is NaN when it is 0).
     """
     device = device or torch.device("cpu")
     encoder = encoder.to(device).eval(); gru = gru.to(device).eval()
@@ -204,18 +208,23 @@ def run_pilot_scenarios(
                               "pctile_among_members": float((vals <= base_m[h][m][q]).mean() * 100)})
     tie = None
     if tie_outcomes:
-        cal = fit_calibration(base_win[-1], dataset, members_t)
-        spec = build_spec(dataset, fidx, cal)
-        spec_all = build_spec(dataset, members_t, cal)
+        cal_t = fit_calibration(base_win[-1], dataset, members_t)
+        hpos = [h for h in horizons if h > 0]
+        cals = {0: cal_t}
+        if hpos:
+            cals.update(fit_horizon_calibrations({y: e.cpu() for y, e in base_emb.items()},
+                                                 gru.cpu(), dataset, hpos, seq_len=seq_len))
+            gru.to(device)
+        spec = build_spec(dataset, fidx, cal_t)
+        spec_all = build_spec(dataset, members_t, cal_t)
         tnames = outcome_names(spec.layers)
         adj_t = layer_adjacency(dataset, t)
-        hpos = [h for h in horizons if h > 0]
         hm = HeuristicTieModel(dataset, hpos) if hpos else None
-        bP = {h: prob_matrices(z_at(base_win, base_roll, h), cal, members_t, spec.focal_pos)
+        bP = {h: prob_matrices(z_at(base_win, base_roll, h), cals[h], members_t, spec.focal_pos)
               for h in horizons}
         bH = dict(zip(hpos, predict_many(hm, adj_t, hpos))) if hm else {}
         for h in horizons:
-            Pa, La = prob_matrices(z_at(base_win, base_roll, h), cal, members_t, spec_all.focal_pos)
+            Pa, La = prob_matrices(z_at(base_win, base_roll, h), cals[h], members_t, spec_all.focal_pos)
             oa = outcomes_from_P(Pa, La, spec_all)
             ob = outcomes_from_P(*bP[h], spec)
             for o in tnames:
@@ -225,7 +234,7 @@ def run_pilot_scenarios(
                     brows.append({"horizon": h, "focal_ccode": f, "measure": f"neg_{o}",
                                   "value": v, "member_sd": float(np.nanstd(vals, ddof=1)),
                                   "pctile_among_members": float((vals[~np.isnan(vals)] <= v).mean() * 100)})
-        tie = dict(cal=cal, spec=spec, names=tnames, adj_t=adj_t, hm=hm, bP=bP, bH=bH,
+        tie = dict(cals=cals, spec=spec, names=tnames, adj_t=adj_t, hm=hm, bP=bP, bH=bH,
                    mem_t=set(members_t))
     ei_y = {y: {k: v.to(device) for k, v in dataset.snapshots[y].edge_indices.items()}
             for y in pert_years}
@@ -257,23 +266,24 @@ def run_pilot_scenarios(
             T = tie
             eff = _effective_edits_t(sc["edits"], T["adj_t"], T["mem_t"])
             ex = toggled_partner_mask(sc["edits"], T["spec"], fidx)
+            dr = toggled_dyad_mask(sc["edits"], T["spec"])
+            n_left = (T["spec"].partners & ~ex).sum(-1).tolist()
             adj_cf = apply_edits_adj(T["adj_t"], eff)
             hpos = sorted(T["bH"])
             Hcf = dict(zip(hpos, predict_many(T["hm"], adj_cf, hpos))) if hpos else {}
         for h in horizons:
             if tie is not None:
                 Pb, Lb = T["bP"][h]
-                ob = outcomes_from_P(Pb, Lb, T["spec"], exclude=ex)
-                oc = outcomes_from_P(*prob_matrices(z_at(win, roll, h), T["cal"], members_t,
-                                                    T["spec"].focal_pos), T["spec"], exclude=ex)
-                om = outcomes_from_P(*mechanical_P(Pb, Lb, eff, T["spec"], T["adj_t"]),
-                                     T["spec"], exclude=ex)
+                ob = outcomes_from_P(Pb, Lb, T["spec"], exclude=ex, drop=dr)
+                oc = outcomes_from_P(*prob_matrices(z_at(win, roll, h), T["cals"][h], members_t,
+                                                    T["spec"].focal_pos), T["spec"],
+                                     exclude=ex, drop=dr)
                 if h in T["bH"]:
-                    hb = outcomes_from_P(T["bH"][h], {}, T["spec"], exclude=ex)
-                    hc = outcomes_from_P(Hcf[h], {}, T["spec"], exclude=ex)
+                    hb = outcomes_from_P(T["bH"][h], {}, T["spec"], exclude=ex, drop=dr)
+                    hc = outcomes_from_P(Hcf[h], {}, T["spec"], exclude=ex, drop=dr)
                 for q, f in enumerate(focal):
                     for o in T["names"]:
-                        d_ = -float(oc[o][q] - ob[o][q]); dm = -float(om[o][q] - ob[o][q])
+                        d_ = -float(oc[o][q] - ob[o][q])
                         dh = -float(hc[o][q] - hb[o][q]) if h in T["bH"] else np.nan
                         rows.append({
                             "label": sc["label"], "edited_focal": sc["focal_ccode"], "i": window_i,
@@ -282,8 +292,8 @@ def run_pilot_scenarios(
                             "n_edits": len(sc["edits"]), "n_edits_applied_t": n_at_t,
                             "n_edits_applied_by_year": " ".join(f"{y}:{n}" for y, n in applied.items()),
                             "horizon": h, "focal_ccode": f, "measure": f"neg_{o}",
-                            "base": -float(ob[o][q]), "delta": d_, "delta_mech": dm,
-                            "delta_heur": dh, "excess_mech": d_ - dm, "excess_heur": d_ - dh,
+                            "base": -float(ob[o][q]), "delta": d_, "delta_heur": dh,
+                            "excess_heur": d_ - dh, "n_partners_left": int(n_left[q]),
                         })
             cm = measures(z_at(win, roll, h), members_t, fidx, base_centroid=bcen[h])
             for q, f in enumerate(focal):
@@ -395,18 +405,20 @@ def build_pilot_scenarios(dataset: MultiplexTemporalDataset, focal_ccodes: Seque
         #    gate tests whether that structure is real.
         fid_all = {dataset.ccode_to_idx[c] for c in focal_ccodes if c in dataset.ccode_to_idx}
         partners = {x for ln in layers for p_ in own[ln] for x in p_ if x != f}
-        clos = [(ln, a, b, "remove") for ln in layers for (a, b) in dy[ln]
-                if a in partners and b in partners and a in mem_set and b in mem_set]
-        if clos:
-            out.append({"label": f"{fc}_bystander_closure", "focal_ccode": fc,
-                        "kind": "bystander_closure", "layer": "all", "q": len(clos), "edits": clos})
+        # audit fix: closure is sampled like the other bystander pools (at
+        # most 50 ties per draw) and never touches another focal state, so
+        # pool size does not drive the comparison
+        clos = [(ln, a, b) for ln in layers for (a, b) in dy[ln]
+                if a in partners and b in partners and not ({a, b} & fid_all)
+                and a in mem_set and b in mem_set]
         two = [(ln, a, b) for ln in layers for (a, b) in dy[ln]
                if (a in partners) != (b in partners) and f not in (a, b)
                and not ({a, b} & fid_all) and a in mem_set and b in mem_set]
         far = [(ln, a, b) for ln in layers for (a, b) in dy[ln]
                if a not in partners and b not in partners and not ({a, b} & fid_all)
                and a in mem_set and b in mem_set]
-        for kind, pool_ in (("bystander_two_step", two), ("bystander_far", far)):
+        for kind, pool_ in (("bystander_closure", clos), ("bystander_two_step", two),
+                            ("bystander_far", far)):
             k = min(50, len(pool_))
             for d in range(n_draws if k else 0):
                 pick = rng.choice(len(pool_), size=k, replace=False)

@@ -106,3 +106,27 @@ def test_heuristic_baseline_responds_to_edit():
     P1 = hm.predict(apply_edits_adj(adj_t, [(ln, a, b, "remove")]), 5)
     pos = {m: q for q, m in enumerate(hm.members)}
     assert float(P1[pos[a], pos[b]]) < float(P0[pos[a], pos[b]])
+
+
+def test_drop_zeroes_toggled_dyads_only():
+    """Spillover (audit fix): drop removes toggled dyads from Pu before the
+    degree outcomes; with nothing toggled the outcomes are unchanged."""
+    from gnn_forecast.tie_outcomes import toggled_dyad_mask
+    ds, z, _ = _world()
+    t = ds.years[-1]
+    mem = sorted(member_indices(ds, t))
+    f = ds.ccode_to_idx[CC0 + 30]
+    cal = fit_calibration(z, ds, mem)
+    spec = build_spec(ds, [f], cal)
+    Pu, Pl = prob_matrices(z, cal, mem, spec.focal_pos)
+    base = outcomes_from_P(Pu, Pl, spec)
+    none = outcomes_from_P(Pu, Pl, spec, drop=toggled_dyad_mask([], spec))
+    for o in base:
+        np.testing.assert_allclose(base[o].numpy(), none[o].numpy())
+    pos = {m: q for q, m in enumerate(mem)}
+    x = [m for m in mem if m != f][0]
+    D = toggled_dyad_mask([("L", f, x, "remove")], spec)
+    assert D.sum() == 2 and D[pos[f], pos[x]] and D[pos[x], pos[f]]
+    dr = outcomes_from_P(Pu, Pl, spec, drop=D)
+    assert np.isclose(float(base["exp_degree"][0] - dr["exp_degree"][0]),
+                      float(Pu[pos[f], pos[x]]))

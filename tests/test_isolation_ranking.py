@@ -161,8 +161,7 @@ def _fake_members(tmp: Path, n: int, rng, perturb_cand: bool = False):
                                          cd_sd_base=1.0 / h, cd_sd_t=1.0,
                                          delta_aff=rng.normal(0, .05),
                                          d_p_partners=-0.05 * eff + rng.normal(0, .002),
-                                         d_p_partners_heur=rng.normal(0, .001),
-                                         d_p_partners_mech=0.0))
+                                         d_p_partners_heur=rng.normal(0, .001)))
         pd.DataFrame(rows).to_csv(tmp / f"member{m}_sweep_long.csv.gz", index=False)
 
 
@@ -189,7 +188,9 @@ def test_aggregate_ranks_and_flags(tmp_path):
     assert con.loc[10, ("sd_ratio_to_t", "mean")] == pytest.approx(0.1)
     integ = top[top.direction == "integrating"]
     assert (integ["iso_p_partners_mean"] < 0).all()
-    assert "iso_p_partners_xheur_mean" in s.columns and "iso_p_partners_xmech_mean" in s.columns
+    assert "iso_p_partners_xheur_mean" in s.columns and "iso_p_partners_xmech_mean" not in s.columns
+    assert s[s.i != 0]["iso_p_partners_xheur_mean"].isna().all()       # heuristic: i = 0 only
+    assert s[s.i == 0]["iso_p_partners_xheur_mean"].notna().any()
     # legacy statistic still runs
     r2 = subprocess.run([sys.executable, str(ROOT / "scripts/19_aggregate_isolation_ranking.py"),
                          "--in-dir", str(tmp_path), "--resample", "years", "--n-members", "4",
@@ -275,19 +276,22 @@ def test_pilot_scenarios_run_and_remove_all_counts(world):
     assert (r.n_edits_applied_t == deg).all()
     assert str(t) in r.n_edits_applied_by_year.iloc[0]
     assert set(b.measure) == set(d.measure)
-    # tie outcomes (redesign part 2): present, mechanical p_partners is 0 for
-    # own single removals (toggled partner excluded), heuristic NaN at h=0,
-    # bystander scenarios exist and never touch the focal state
+    # tie outcomes (audit fix: spillover only): no mechanical columns; the
+    # toggled partner is dropped, so remove_all leaves no partner and
+    # p_partners is NaN there; single removals keep the other partners;
+    # heuristic NaN at h=0; bystander draws cap at 50 edits and never touch
+    # any focal state
     tp = d[d.measure == "neg_p_partners"]
-    assert len(tp)
-    rs = tp[tp.kind == "remove_single"]
-    assert np.allclose(rs["delta_mech"].fillna(0), 0.0)
+    assert len(tp) and "delta_mech" not in d.columns and "excess_mech" not in d.columns
+    ra = tp[tp.label == allrm["label"]]
+    assert (ra.n_partners_left == 0).all() and ra["delta"].isna().all()
+    rs = tp[(tp.kind == "remove_single") & (tp.n_partners_left > 0)]
+    assert len(rs) and rs["delta"].notna().all()
     assert tp[tp.horizon == 0]["delta_heur"].isna().all()
     assert tp[tp.horizon == 5]["delta_heur"].notna().any()
-    ed = d[(d.measure == "neg_exp_degree") & (d.kind == "remove_single") & (d.horizon == 0)]
-    assert (ed["delta_mech"] > 0).all()            # removal: less expected degree = more isolated
     by = [s_ for s_ in sc if s_["kind"].startswith("bystander")]
     assert by and all(a not in (e[1], e[2]) for s_ in by for e in s_["edits"])
+    assert all(len(s_["edits"]) <= 50 for s_ in by)
 
 
 def test_layer_coverage_reports_layers_without_data_at_t():
@@ -325,14 +329,14 @@ def test_gate_aggregate_reads_null_world_label(tmp_path):
 
 
 def test_sweep_tie_outcomes_columns_and_mechanics(world):
-    """Tie outcomes (redesign part 2): columns exist; the toggled partner is
-    excluded so the mechanical p_partners delta is 0; a focal removal lowers
-    mechanical expected degree by the baseline P of that dyad; batched GNN
-    deltas match a direct single-scenario computation."""
+    """Tie outcomes (audit fix): spillover-only columns exist, no mechanical
+    columns; batched GNN deltas (year-t calibration, toggled dyads dropped
+    from both arms) match a direct single-scenario computation."""
     from gnn_forecast.feature_intervention import encode_history
     from gnn_forecast.diagnostic_v3 import member_indices
     from gnn_forecast.tie_outcomes import (build_spec, fit_calibration, outcomes_from_P,
-                                           prob_matrices, toggled_partner_mask)
+                                           prob_matrices, toggled_dyad_mask,
+                                           toggled_partner_mask)
     from gnn_forecast.edge_intervention import _drop_dyads
     ds, feats, enc, gru = world
     t = ds.years[-1]
@@ -343,14 +347,12 @@ def test_sweep_tie_outcomes_columns_and_mechanics(world):
     sel = pd.concat([rem, oth])
     long, _ = run_isolation_sweep(enc, gru, ds, feats.by_year, sel, seq_len=5,
                                   config=SweepConfig(focal_ccodes=(fa,), windows=(0,),
-                                                     horizons=(1, 5)), verbose=False)
-    for c in ("d_p_partners", "d_p_partners_mech", "d_p_partners_heur", "d_exp_degree_mech",
-              "d_eig_cal", "d_exp_deg_pct_heur", "base_p_majors"):
+                                                     horizons=(1, 5), calibration="year_t"),
+                                  verbose=False)
+    for c in ("d_p_partners", "d_p_partners_heur", "d_eig_cal", "d_exp_deg_pct_heur",
+              "base_p_majors"):
         assert c in long.columns
-    own = long[long.touches_focal]
-    assert np.allclose(own["d_p_partners_mech"], 0.0)
-    assert (own["d_exp_degree_mech"] < 0).all()
-    assert np.allclose(long[~long.touches_focal]["d_p_partners_mech"].fillna(0), 0.0)
+    assert not any(c.endswith("_mech") for c in long.columns)
     # direct recomputation for the first candidate at h=1, window i=0
     r = sel.iloc[0]
     emb = encode_history(enc, ds, feats.by_year)
@@ -365,9 +367,43 @@ def test_sweep_tie_outcomes_columns_and_mechanics(world):
         zt = enc(feats.by_year[t], ei, ew, dict(snap.layer_mask))
     cw = win.clone(); cw[-1] = zt
     rb = rollout_batched(gru, torch.stack([win, cw], 0), 1)[:, 0]
-    ex = toggled_partner_mask([(r.layer, int(r.a_idx), int(r.b_idx), "remove")], spec, [f])
-    ob = outcomes_from_P(*prob_matrices(rb[0], cal, mem, spec.focal_pos), spec, exclude=ex)
-    oc = outcomes_from_P(*prob_matrices(rb[1], cal, mem, spec.focal_pos), spec, exclude=ex)
+    ed_ = [(r.layer, int(r.a_idx), int(r.b_idx), "remove")]
+    ex = toggled_partner_mask(ed_, spec, [f]); dr = toggled_dyad_mask(ed_, spec)
+    ob = outcomes_from_P(*prob_matrices(rb[0], cal, mem, spec.focal_pos), spec, exclude=ex, drop=dr)
+    oc = outcomes_from_P(*prob_matrices(rb[1], cal, mem, spec.focal_pos), spec, exclude=ex, drop=dr)
     got = long[(long.cand_id == r.cand_id) & (long.horizon == 1)].iloc[0]
     for o in ("p_partners", "exp_degree", "eig_cal", "p_majors"):
         np.testing.assert_allclose(got[f"d_{o}"], float(oc[o][0] - ob[o][0]), atol=1e-6)  # NaN==NaN
+
+
+def test_sweep_per_horizon_calibration_runs(world):
+    """Default calibration is walk-forward per horizon; tie deltas finite for
+    a non-focal removal and heuristic xheur only exists where computed."""
+    ds, feats, enc, gru = world
+    fa = CC0 + A
+    cand = build_candidates(ds, [fa], n_shared_per_layer=0, n_random_per_layer=0)
+    sel = cand[(cand.op == "remove") & (cand.a_ccode != fa) & (cand.b_ccode != fa)].head(2)
+    long, _ = run_isolation_sweep(enc, gru, ds, feats.by_year, sel, seq_len=5,
+                                  config=SweepConfig(focal_ccodes=(fa,), windows=(0,),
+                                                     horizons=(1, 5)), verbose=False)
+    assert long["d_p_partners"].notna().all()
+    assert long["d_exp_degree"].notna().all()
+
+
+def test_fit_horizon_calibrations_walk_forward(world):
+    """One calibration per h > 0; slope sign agrees with the walk-forward AUC
+    (the fixture's untrained models can rank ties worse than chance, which
+    must raise a warning, not pass silently)."""
+    from gnn_forecast.feature_intervention import encode_history
+    from gnn_forecast.tie_outcomes import fit_horizon_calibrations
+    ds, feats, enc, gru = world
+    emb = encode_history(enc, ds, feats.by_year)
+    import warnings
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        cals = fit_horizon_calibrations(emb, gru, ds, [1, 5], seq_len=5)
+    assert set(cals) == {1, 5}
+    for c in cals.values():
+        assert (c.union.b > 0) == (c.auc_union > 0.5)
+    n_neg = sum(c.union.b <= 0 for c in cals.values())
+    assert sum("calibration slope" in str(x.message) for x in w) == n_neg

@@ -66,8 +66,8 @@ from gnn_forecast.forecast_v3 import EmbeddingGRU
 from gnn_forecast.heterogeneous_model import HeterogeneousEncoder
 from gnn_forecast.heuristic_baseline import HeuristicTieModel, apply_edits_adj, predict_many
 from gnn_forecast.tie_outcomes import (
-    build_spec, fit_calibration, layer_adjacency, mechanical_P, outcome_names,
-    outcomes_from_P, partner_outcomes, prob_matrices, toggled_partner_mask,
+    build_spec, fit_calibration, fit_horizon_calibrations, layer_adjacency, outcome_names,
+    outcomes_from_P, prob_matrices_by_h, toggled_dyad_mask, toggled_partner_mask,
 )
 
 SEED = 123
@@ -235,8 +235,13 @@ class SweepConfig:
     horizons: Tuple[int, ...] = (1, 2, 3, 5, 7, 10)
     batch_size: int = 32
     # Redesign part 2 (2026-11-28): calibrated tie-probability outcomes
-    # (gnn_forecast.tie_outcomes) with mechanical and heuristic baselines.
+    # (gnn_forecast.tie_outcomes), spillover only (toggled dyads dropped from
+    # both arms), with the heuristic baseline. Computed at tie_horizons only
+    # (NaN elsewhere) to bound cost. calibration: "per_horizon" (walk-forward
+    # h-step probabilities; default) or "year_t" (pre-registered gate).
     tie_outcomes: bool = True
+    tie_horizons: Tuple[int, ...] = (1, 5, 10)
+    calibration: str = "per_horizon"
 
 
 def _outcomes(z: torch.Tensor, members: List[int], focal_idx: List[int]):
@@ -314,33 +319,41 @@ def run_isolation_sweep(
     hk = np.array(hz) - 1
     tie = None
     if config.tie_outcomes:
-        cal = fit_calibration(base_win[-1], dataset, members_t)
-        spec = build_spec(dataset, focal_idx, cal)
+        thk = [h for h in hz if h in config.tie_horizons]
+        if not thk:
+            raise ValueError(f"no tie_horizons {config.tie_horizons} among horizons {hz}")
+        tpos = np.array([hz.index(h) for h in thk])            # slots in hz
+        cal_t = fit_calibration(base_win[-1], dataset, members_t)
+        if config.calibration == "per_horizon":
+            cals = fit_horizon_calibrations(base_emb, gru, dataset, thk, seq_len=seq_len)
+        elif config.calibration == "year_t":
+            cals = {h: cal_t for h in thk}
+        else:
+            raise ValueError(config.calibration)
+        cal_list = [cals[h] for h in thk]
+        spec = build_spec(dataset, focal_idx, cal_t)
         onames = outcome_names(spec.layers)
-        Pu_b, Pl_b = prob_matrices(base_roll[hk], cal, members_t, spec.focal_pos)  # [nH,M,M]
-        base_full = outcomes_from_P(Pu_b, Pl_b, spec)                              # {o: [nH,F]}
+        Pu_b, Pl_b = prob_matrices_by_h(base_roll[np.array(thk) - 1], cal_list, members_t,
+                                        spec.focal_pos)                       # [nT,M,M]
         adj_t = layer_adjacency(dataset, t)
-        hm = HeuristicTieModel(dataset, hz)
-        Ph_b = predict_many(hm, adj_t, hz)
-        heur_full = outcomes_from_P(Ph_b, {}, spec)
-        tie = dict(cal=cal, spec=spec, names=onames, Pu_b=Pu_b, Pl_b=Pl_b,
-                   base_full=base_full, adj_t=adj_t, hm=hm, Ph_b=Ph_b, heur_full=heur_full,
-                   per_cand={})
+        hm = HeuristicTieModel(dataset, thk)
+        Ph_b = predict_many(hm, adj_t, thk)                                    # [nT,M,M]
+        tie = dict(cals=cal_list, spec=spec, names=onames, Pu_b=Pu_b, Pl_b=Pl_b, adj_t=adj_t,
+                   hm=hm, Ph_b=Ph_b, thk=thk, tpos=tpos, per_cand={})
         if verbose:
-            print(f"  tie outcomes: calibration AUC (union, t) {cal.auc_union:.3f}; "
-                  f"layers {spec.layers}")
+            print(f"  tie outcomes ({config.calibration}): AUC union by horizon "
+                  + ", ".join(f"h{h} {c.auc_union:.3f}" for h, c in zip(thk, cal_list))
+                  + f"; heuristic layers {hm.layers}")
 
-    def _cand_baselines(edits, ex):
-        """Mechanical and heuristic deltas for one candidate: {o: [nH, F]}."""
+    def _cand_heuristic(edits, ex, D):
+        """Heuristic spillover delta for one candidate: {o: [nT, F]}. The
+        heuristic sees the graph at t only, so it is the same for every
+        window i; compare with the GNN at i = 0 (aggregation does this)."""
         T = tie
-        b_ex = dict(T["base_full"]); b_ex.update(partner_outcomes(T["Pu_b"], T["Pl_b"], T["spec"], ex))
-        Pm, Plm = mechanical_P(T["Pu_b"], T["Pl_b"], edits, T["spec"], T["adj_t"])
-        mo = outcomes_from_P(Pm, Plm, T["spec"], exclude=ex)
-        h_ex = dict(T["heur_full"]); h_ex.update(partner_outcomes(T["Ph_b"], {}, T["spec"], ex))
-        Ph = predict_many(T["hm"], apply_edits_adj(T["adj_t"], edits), hz)
-        ho = outcomes_from_P(Ph, {}, T["spec"], exclude=ex)
-        return ({o: (mo[o] - b_ex[o]).numpy() for o in T["names"]},
-                {o: (ho[o] - h_ex[o]).numpy() for o in T["names"]})
+        hb = outcomes_from_P(T["Ph_b"], {}, T["spec"], exclude=ex, drop=D)
+        hc = outcomes_from_P(predict_many(T["hm"], apply_edits_adj(T["adj_t"], edits), T["thk"]),
+                             {}, T["spec"], exclude=ex, drop=D)
+        return {o: (hc[o] - hb[o]).numpy() for o in T["names"]}
 
     # Per-year cached inputs
     ei_y = {y: {k: v.to(device) for k, v in dataset.snapshots[y].edge_indices.items()}
@@ -359,7 +372,7 @@ def run_isolation_sweep(
     rows_audit: List[dict] = []
     cand = candidates.reset_index(drop=True)
     n = len(cand)
-    pending: List[tuple] = []   # (cand row, i, window, n_changed, exclude [F,M] or None)
+    pending: List[tuple] = []   # (cand row, i, window, n_changed, exclude [F,M], drop [M,M])
 
     def flush():
         if not pending:
@@ -403,18 +416,22 @@ def run_isolation_sweep(
         if tie is not None:
             T = tie
             EX = torch.stack([p[4] for p in pending], 0).unsqueeze(1)           # [B,1,F,M]
-            Pu_c, Pl_c = prob_matrices(roll[:, hk], T["cal"], members_t, T["spec"].focal_pos)
-            co = outcomes_from_P(Pu_c, Pl_c, T["spec"], exclude=EX)             # {o: [B,nH,F]}
-            bp = partner_outcomes(T["Pu_b"].unsqueeze(0), {k: v.unsqueeze(0) for k, v in T["Pl_b"].items()},
-                                  T["spec"], EX)
+            DR = torch.stack([p[5] for p in pending], 0).unsqueeze(1)           # [B,1,M,M]
+            Pu_c, Pl_c = prob_matrices_by_h(roll[:, np.array(T["thk"]) - 1], T["cals"], members_t,
+                                            T["spec"].focal_pos)               # [B,nT,M,M]
+            co = outcomes_from_P(Pu_c, Pl_c, T["spec"], exclude=EX, drop=DR)    # {o: [B,nT,F]}
+            bo = outcomes_from_P(T["Pu_b"].unsqueeze(0).expand(B, -1, -1, -1),
+                                 {k: v.unsqueeze(0) for k, v in T["Pl_b"].items()},
+                                 T["spec"], exclude=EX, drop=DR)
             for o in T["names"]:
-                base_o = bp[o] if o in bp else T["base_full"][o].unsqueeze(0).expand(B, -1, -1)
-                mech = np.stack([T["per_cand"][p[0]][0][o] for p in pending], 0)
-                heur = np.stack([T["per_cand"][p[0]][1][o] for p in pending], 0)
-                df[f"base_{o}"] = base_o.numpy().reshape(-1)
-                df[f"d_{o}"] = (co[o] - base_o).numpy().reshape(-1)
-                df[f"d_{o}_mech"] = mech.reshape(-1)
-                df[f"d_{o}_heur"] = heur.reshape(-1)
+                full_b = np.full((B, nH, F), np.nan); full_d = np.full((B, nH, F), np.nan)
+                full_h = np.full((B, nH, F), np.nan)
+                full_b[:, T["tpos"]] = bo[o].numpy()
+                full_d[:, T["tpos"]] = (co[o] - bo[o]).numpy()
+                full_h[:, T["tpos"]] = np.stack([T["per_cand"][p[0]][o] for p in pending], 0)
+                df[f"base_{o}"] = full_b.reshape(-1)
+                df[f"d_{o}"] = full_d.reshape(-1)
+                df[f"d_{o}_heur"] = full_h.reshape(-1)
         rows_long.append(df)
         pending.clear()
 
@@ -443,11 +460,12 @@ def run_isolation_sweep(
             with torch.no_grad():
                 cf_year[y] = encoder(nf_y[y], mod_ei, mod_ew, dict(snap.layer_mask)).detach().cpu()
             changed.append(y)
-        ex_c = None
+        ex_c = dr_c = None
         if tie is not None and changed:
             edits = [(ln, a, b, op)] if t in changed else []
             ex_c = toggled_partner_mask([(ln, a, b, op)], tie["spec"], focal_idx)
-            tie["per_cand"][ci] = _cand_baselines(edits, ex_c)
+            dr_c = toggled_dyad_mask([(ln, a, b, op)], tie["spec"])
+            tie["per_cand"][ci] = _cand_heuristic(edits, ex_c, dr_c)
         for i in config.windows:
             yrs = [y for y in changed if y >= t - i]
             rows_audit.append({
@@ -461,7 +479,7 @@ def run_isolation_sweep(
             for k, y in enumerate(gru_years):
                 if y in yrs:
                     win[k] = cf_year[y]
-            pending.append((ci, i, win, len(yrs), ex_c))
+            pending.append((ci, i, win, len(yrs), ex_c, dr_c))
         if len(pending) >= config.batch_size:
             flush()
             if tie is not None:

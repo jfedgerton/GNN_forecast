@@ -175,8 +175,10 @@ def main() -> None:
     checks.to_csv(out / f"{args.tag}_pilot_checks.csv", index=False)
 
     # Redesign part 2: tie-probability outcomes (neg_*; positive = more
-    # isolated) net of the mechanical and heuristic baselines, plus the
-    # bystander edits that do not touch the focal state.
+    # isolated). Spillover only: the toggled dyads are dropped from both arms,
+    # so remove_all leaves no partner and p_partners is NaN there by design;
+    # remove_half (q = 0.5, mean over draws) is the partner-based check.
+    # expected_sign_* is NaN (not False) when the delta is NaN.
     tm = deltas[deltas.measure.str.startswith("neg_p_") | deltas.measure.isin(
         ["neg_exp_degree", "neg_exp_deg_pct", "neg_eig_cal"])]
     tsum = []
@@ -186,11 +188,17 @@ def main() -> None:
         ah = d[d.kind == "add_hubs"]; ahm = ah[ah.q == ah.q.max()] if len(ah) else ah
         rs = d[d.kind == "remove_single"]; as_ = d[d.kind == "add_single"]
         row = {"focal": FOCAL_NAMES.get(fc, fc), "measure": m, "horizon": h, "i": wi}
-        for nm, x in (("remove_all", ra), ("add_hubs_max", ahm)):
-            for c in ("delta", "delta_mech", "delta_heur", "excess_mech", "excess_heur"):
-                row[f"{nm}_{c}"] = float(x[c].iloc[0]) if len(x) else np.nan
-        row["expected_sign_remove_all"] = bool(row["remove_all_delta"] > 0)
-        row["expected_sign_add_hubs"] = bool(row["add_hubs_max_delta"] < 0)
+        rh = d[(d.kind == "remove_frac") & (d.q == 0.5)]
+        for nm, x in (("remove_all", ra), ("remove_half", rh), ("add_hubs_max", ahm)):
+            for c in ("delta", "delta_heur", "excess_heur"):
+                row[f"{nm}_{c}"] = float(x[c].mean()) if len(x) and x[c].notna().any() else np.nan
+            row[f"{nm}_n_partners_left"] = float(x["n_partners_left"].mean()) if len(x) else np.nan
+
+        def _sign(v, positive):
+            return np.nan if pd.isna(v) else float(v > 0 if positive else v < 0)
+        row["expected_sign_remove_all"] = _sign(row["remove_all_delta"], True)
+        row["expected_sign_remove_half"] = _sign(row["remove_half_delta"], True)
+        row["expected_sign_add_hubs"] = _sign(row["add_hubs_max_delta"], False)
         for nm, x, bad in (("single_remove", rs, lambda v: v < 0), ("single_add", as_, lambda v: v > 0)):
             row[f"n_{nm}"] = len(x)
             for c in ("delta", "excess_heur"):

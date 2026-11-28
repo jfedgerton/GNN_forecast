@@ -4,7 +4,9 @@
 # Runs on Roar with module r/4.2.1 (peacesciencer 1.2.0 in the user library).
 #
 # Output: data/processed/conflict_dyads.csv, one row per undirected COW
-# dyad-year 1946-2016 (ccode1 < ccode2):
+# dyad-year 1946-2016 (ccode1 < ccode2). GML MID coverage ends earlier
+# (about 2010-2014 depending on the peacesciencer version); script 26 finds
+# the last year with an onset and drops outcome windows that pass it.
 #   gmlmidonset, gmlmidongoing   GML MID onset / ongoing in that year
 #   contig                        direct contiguity (land or <= 400 miles water)
 #   lcapdist                      log capital distance
@@ -13,6 +15,9 @@
 #   joint_dem                     both v2x_polyarchy >= 0.5
 #   major                         at least one COW major power
 #   peaceyrs                      years since the dyad's last MID onset (or since 1946)
+#                                 Caveat: left-censored at 1946 (pre-1946 MIDs are not
+#                                 counted) and counts years before the dyad existed as
+#                                 peace; the spline in script 26 absorbs some of this.
 
 suppressPackageStartupMessages({
   library(dplyr)
@@ -23,7 +28,7 @@ suppressPackageStartupMessages({
 out <- "data/processed/conflict_dyads.csv"
 
 dy <- create_dyadyears(system = "cow", directed = FALSE, subset_years = 1946:2016) %>%
-  add_gml_mids(keep = NULL) %>%
+  add_gml_mids() %>%
   add_contiguity() %>%
   add_capital_distance() %>%
   add_nmc() %>%
@@ -31,6 +36,7 @@ dy <- create_dyadyears(system = "cow", directed = FALSE, subset_years = 1946:201
   add_democracy() %>%
   add_cow_majors()
 
+stopifnot(all(c("gmlmidonset", "gmlmidongoing") %in% names(dy)))
 dy <- dy %>%
   transmute(
     year, ccode1 = as.integer(ccode1), ccode2 = as.integer(ccode2),
@@ -53,6 +59,7 @@ dy <- dy %>%
   select(-last_onset)
 
 stopifnot(all(dy$ccode1 < dy$ccode2))
+stopifnot(!any(duplicated(dy[, c("ccode1", "ccode2", "year")])))
 write_csv(dy, out)
 cat("wrote", nrow(dy), "dyad-years to", out, "\n")
 print(dy %>% summarise(onset_rate = mean(gmlmidonset, na.rm = TRUE),

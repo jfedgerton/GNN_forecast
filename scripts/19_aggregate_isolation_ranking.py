@@ -14,8 +14,10 @@ untouched t-1 partners (gnn_forecast.tie_outcomes), in probability units,
 POSITIVE = more isolating. Calibration is fitted per member, so the units
 are comparable across members. Every tie outcome o is also reported as
 iso_o_xheur = -(d_o - d_o_heur), the effect in excess of the non-GNN
-heuristic tie model, and iso_o_xmech = -(d_o - d_o_mech), in excess of
-changing only the toggled dyad. --stat delta_cd_z0 reproduces the
+heuristic tie model (spillover vs spillover; i = 0 only, since the
+heuristic sees the graph at t and the GNN effect at i > 0 includes earlier
+years). The sweep's tie deltas are already spillover-only: toggled dyads
+are dropped from both arms. --stat delta_cd_z0 reproduces the
 original (centroid-distance) ranking, kept as a documented negative result.
 
 Legacy statistic: delta_cd_z0 (the focal state's change in centroid
@@ -84,7 +86,8 @@ COLS = list(LEGACY_COLS)
 
 
 def add_iso_columns(d: pd.DataFrame) -> list:
-    """Derive iso_o, iso_o_xheur, iso_o_xmech from the sweep's d_o columns.
+    """Derive iso_o and iso_o_xheur from the sweep's d_o columns. xheur is
+    NaN for i != 0 (audit fix: the heuristic only sees the graph at t).
     Returns the new column names."""
     new = []
     outs = [c[2:] for c in d.columns if c.startswith("d_")
@@ -93,9 +96,10 @@ def add_iso_columns(d: pd.DataFrame) -> list:
         d[f"iso_{o}"] = -d[f"d_{o}"]
         new.append(f"iso_{o}")
         if f"d_{o}_heur" in d:
-            d[f"iso_{o}_xheur"] = -(d[f"d_{o}"] - d[f"d_{o}_heur"]); new.append(f"iso_{o}_xheur")
-        if f"d_{o}_mech" in d:
-            d[f"iso_{o}_xmech"] = -(d[f"d_{o}"] - d[f"d_{o}_mech"]); new.append(f"iso_{o}_xmech")
+            x = -(d[f"d_{o}"] - d[f"d_{o}_heur"])
+            if "i" in d:
+                x = x.where(d["i"] == 0)
+            d[f"iso_{o}_xheur"] = x; new.append(f"iso_{o}_xheur")
     return new
 
 
@@ -130,7 +134,7 @@ def main() -> None:
     ap.add_argument("--sd-tol", type=float, default=1e-10)
     ap.add_argument("--stat", default="iso_p_partners",
                     help="ranking statistic (positive = isolating): iso_<outcome>, "
-                         "iso_<outcome>_xheur, iso_<outcome>_xmech, or delta_cd_z0 (legacy)")
+                         "iso_<outcome>_xheur (i = 0 only), or delta_cd_z0 (legacy)")
     ap.add_argument("--min-effect", type=float, default=None,
                     help="reporting floor on |mean STAT| for `notable` (default 0.1 for "
                          "delta_cd_z0, 0.005 = half a percentage point for iso_* statistics)")
@@ -163,7 +167,15 @@ def main() -> None:
 
     parts, meta, contraction = [], None, []
     for m, f in enumerate(files):
-        d = pd.read_csv(f)
+        # audit fix (memory): read only what is used, tie columns as float32
+        hdr = pd.read_csv(f, nrows=0).columns
+        want = set(KEYS + META + ["n_years_changed", "cd_sd_base", "cd_sd_t"] + LEGACY_COLS)
+        base_o = STAT[4:].replace("_xheur", "") if STAT.startswith("iso_") else "p_partners"
+        for o in {base_o, "p_partners"}:
+            want |= {f"d_{o}", f"d_{o}_heur"}
+        use = [c for c in hdr if c in want]
+        d = pd.read_csv(f, usecols=use,
+                        dtype={c: "float32" for c in use if c.startswith("d_")})
         if meta is None:
             meta = d[META + ["n_years_changed", "i"]].drop_duplicates(["cand_id", "i"])
         sdh = d.drop_duplicates("horizon")[["horizon", "cd_sd_base", "cd_sd_t"]].copy()

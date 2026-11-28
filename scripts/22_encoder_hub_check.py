@@ -20,6 +20,9 @@ Outcomes per hub (sign of the change; "isolating" = expected direction):
   pcal_deg_pct percentile of sum_j P_cal(h, j) among all nodes (expect down)
   cd           distance to the node centroid                  (expect up)
   norm         ||z_h|| (diagnostic)
+Note (audit): pcal_former validates P with the REMOVED partners (does the
+encoder lower P on the toggled dyads?). It is not the paper's p_partners,
+which is spillover onto UNTOUCHED partners with toggled dyads dropped.
 
 Pass rule (fixed before running, posted to Jared 2026-11-28): a variant
 passes if remove_all lowers pcal_former in > 90% of hub draws

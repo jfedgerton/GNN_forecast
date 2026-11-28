@@ -281,3 +281,19 @@ def test_layer_coverage_reports_layers_without_data_at_t():
     assert cov.loc["B", "last_observed_year"] == 2006
     c = build_candidates(ds, [1], n_shared_per_layer=0, n_random_per_layer=0)
     assert set(c.layer) == {"A"}
+
+
+def test_gate_aggregate_reads_null_world_label(tmp_path):
+    """pandas reads the string "null" as NaN by default; the gate must not."""
+    row = dict(world="null", rep=0, seed=123, design_ok=True, i=4, horizon=5, del_ah_z=0.1,
+               del_ah_rank=2, n_deletions=10, best_add_z=-0.1, best_add_is_a_core=True,
+               min_a_core_add_z=-0.1)
+    for w in ("planted", "null"):
+        pd.DataFrame([{**row, "world": w}]).to_csv(tmp_path / f"rep_{w}_000.csv", index=False)
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/20_run_isolation_gate.py"),
+                        "--aggregate-only", "--n-reps", "1", "--out-dir", str(tmp_path)],
+                       capture_output=True, text=True, env={"PYTHONPATH": str(ROOT / "src"),
+                                                            "PATH": "/usr/bin:/bin"})
+    assert "found planted=1 null=0" not in (r.stdout + r.stderr)
+    per = pd.read_csv(tmp_path / "iso_gate_per_replicate.csv", keep_default_na=False)
+    assert set(per.world) == {"planted", "null"}

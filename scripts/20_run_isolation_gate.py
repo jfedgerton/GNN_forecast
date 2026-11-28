@@ -131,7 +131,9 @@ def main() -> None:
     if extra or missing:
         raise SystemExit(f"rep files do not match --n-reps {args.n_reps}: "
                          f"missing {sorted(missing)[:5]}, unexpected {sorted(extra)[:5]}")
-    per = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    # keep_default_na=False: pandas otherwise reads the world label "null" as NaN
+    per = pd.concat([pd.read_csv(f, keep_default_na=False, na_values=[""]) for f in files],
+                    ignore_index=True)
     n_pl = per[per.world == "planted"].rep.nunique(); n_nu = per[per.world == "null"].rep.nunique()
     if n_pl != args.n_reps or n_nu != args.n_reps:
         raise SystemExit(f"expected {args.n_reps} reps per world, found planted={n_pl} null={n_nu}")

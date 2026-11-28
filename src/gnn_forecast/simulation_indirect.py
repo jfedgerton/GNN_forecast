@@ -210,7 +210,7 @@ def bystander_candidates(ds, A_t: np.ndarray, focal: List[int]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-SPEC = "a2.1"              # amendment 2 as revised after the GPT audit
+SPEC = "a2.2"              # a2.1 + GPT re-audit (holdout gates validity, exact manifest)
 GATE_ORIGINS_BACK = (10, 5)  # OOS calibration origins (YEARS start 1997: t-15 is too short for the GRU)
 
 

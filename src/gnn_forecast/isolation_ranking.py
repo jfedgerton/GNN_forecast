@@ -440,6 +440,10 @@ def run_isolation_sweep(
                 full_b[:, T["tpos"]] = bo[o].numpy()
                 full_d[:, T["tpos"]] = (co[o] - bo[o]).numpy()
                 full_h[:, T["tpos"]] = np.stack([T["per_cand"][p[0]][o] for p in pending], 0)
+                # the heuristic sees only the graph at t, so it is comparable to
+                # the GNN only at window i = 0 (GPT re-audit: enforce here, at
+                # the source, not only downstream in script 19)
+                full_h[i_arr != 0] = np.nan
                 df[f"base_{o}"] = full_b.reshape(-1)
                 df[f"d_{o}"] = full_d.reshape(-1)
                 df[f"d_{o}_heur"] = full_h.reshape(-1)

@@ -348,8 +348,10 @@ def build_spec(dataset: MultiplexTemporalDataset, focal_idx: Sequence[int],
     adj = {k: v for k, v in layer_adjacency(dataset, py).items() if k in keep}
     U = union_adjacency(adj, dataset.num_nodes)[np.ix_(mem, mem)]
     partners = torch.as_tensor(U[fpos] > 0)
-    pl = {ln: torch.as_tensor(A[np.ix_(mem, mem)][fpos] > 0)
-          for ln, A in adj.items() if ln in cal.layers}
+    # schema from the layer universe, NOT cal.layers (GPT re-audit): a layer
+    # whose head failed at the calibration used here (e.g. h = 0) keeps its
+    # column, NaN where unavailable, and valid horizons still report it
+    pl = {ln: torch.as_tensor(A[np.ix_(mem, mem)][fpos] > 0) for ln, A in adj.items()}
     maj_pos = [pos[dataset.ccode_to_idx[c]] for c in MAJORS
                if c in dataset.ccode_to_idx and dataset.ccode_to_idx[c] in pos]
     majors = torch.zeros(len(fpos), len(members), dtype=torch.bool)
@@ -505,9 +507,11 @@ def fit_oos_calibrations(origin_rolls: Dict[int, torch.Tensor], dataset: Multipl
     <= b, from the window ending at b. For each h, pools member pairs (at b
     and b+h) over origins with b + h <= t; scores are z-standardised within
     each (origin, h), so the logit is in standard units (m = 0, s = 1).
-    Validation: when >= 2 origins exist for h, refit on all but the latest
-    origin and score the latest (out-of-sample AUC, calibration intercept
-    and slope, Brier, mean P vs realised rate). Returns (cals, report)."""
+    Validation: refit on all but the latest origin and score the latest
+    (out-of-sample AUC, calibration intercept and slope, Brier, mean P vs
+    realised rate). The holdout GATES validity: fewer than 2 origins, a
+    failed holdout fit, holdout AUC <= 0.5 or holdout slope <= 0 makes the
+    horizon INVALID. Returns (cals, report)."""
     import pandas as pd
     t = dataset.years[-1]
     layers = outcome_layers(dataset)
@@ -542,16 +546,50 @@ def fit_oos_calibrations(origin_rolls: Dict[int, torch.Tensor], dataset: Multipl
                    n_pairs=len(sc), auc_pooled=cal.auc_union, slope=cal.union.b,
                    intercept=cal.union.a, valid=cal.valid, reason=cal.reason,
                    layers_dropped=" ".join(cal.layers_dropped))
-        if len(per) >= 2:
+        # Temporal holdout GATES validity (GPT re-audit): refit on all but the
+        # latest origin and score the latest. INVALID if there is no holdout
+        # (< 2 origins), the holdout fit fails, holdout AUC <= 0.5 or the
+        # holdout calibration slope <= 0. Layer heads get the same check on
+        # their own target and are dropped at this horizon if they fail.
+        hold_why = []
+        if len(per) < 2:
+            hold_why.append(f"insufficient validation origins ({len(per)} < 2)")
+        else:
             tr = per[:-1]; te = per[-1]
             f = _fit_logit(np.concatenate([p[1] for p in tr]), np.concatenate([p[2] for p in tr]), 1.0)
             p_te = 1.0 / (1.0 + np.exp(-(f.a + f.b * te[1])))
             lg = np.log(np.clip(p_te, 1e-9, 1 - 1e-9) / np.clip(1 - p_te, 1e-9, 1))
             cs = _fit_logit(lg, te[2], 1.0)
-            row.update(holdout_origin=te[0], holdout_auc=_auc(te[1], te[2]),
+            h_auc = _auc(te[1], te[2])
+            row.update(holdout_origin=te[0], holdout_auc=h_auc,
                        holdout_cal_intercept=cs.a, holdout_cal_slope=cs.b,
                        holdout_brier=float(np.mean((p_te - te[2]) ** 2)),
                        holdout_mean_p=float(p_te.mean()), holdout_rate=float(te[2].mean()))
+            if not (f.converged and cs.converged):
+                hold_why.append("holdout fit did not converge")
+            if not (h_auc > 0.5):
+                hold_why.append(f"holdout AUC {h_auc:.3f} <= 0.5")
+            if not (cs.b > 0):
+                hold_why.append(f"holdout calibration slope {cs.b:.3f} <= 0")
+            for ln in list(cal.layers):
+                ytr = np.concatenate([p[3].get(ln, np.full(len(p[1]), np.nan)) for p in tr])
+                yte = te[3].get(ln, np.full(len(te[1]), np.nan))
+                str_ = np.concatenate([p[1] for p in tr])
+                ok_tr, ok_te = ~np.isnan(ytr), ~np.isnan(yte)
+                bad = not (ok_tr.sum() and ok_te.sum() and ytr[ok_tr].sum() > 0 and yte[ok_te].sum() > 0)
+                if not bad:
+                    fl = _fit_logit(str_[ok_tr], ytr[ok_tr], 1.0)
+                    pl_ = 1.0 / (1.0 + np.exp(-(fl.a + fl.b * te[1][ok_te])))
+                    lgl = np.log(np.clip(pl_, 1e-9, 1 - 1e-9) / np.clip(1 - pl_, 1e-9, 1))
+                    csl = _fit_logit(lgl, yte[ok_te], 1.0)
+                    bad = (not (fl.converged and csl.converged) or not (csl.b > 0)
+                           or not (_auc(te[1][ok_te], yte[ok_te]) > 0.5))
+                if bad:
+                    cal.layers.pop(ln); cal.layers_dropped.append(ln)
+        if hold_why:
+            cal.valid = False
+            cal.reason = "; ".join([r for r in [cal.reason] if r] + hold_why)
+        row.update(valid=cal.valid, reason=cal.reason, layers_dropped=" ".join(cal.layers_dropped))
         rep_rows.append(row)
         cals[h] = cal
     return cals, pd.DataFrame(rep_rows)

@@ -46,6 +46,18 @@ Still no model run on seeds 2123-2152 (smoke tests used seed base 9000).
 | 14 | I3 is reported only, using contrasts standardised by the SD of d within each world. | I3 compared different worlds |
 | 15 | Run manifest. Every rep must have seed == 2123 + rep, spec a2.1, one epoch setting, and the full cell set. Otherwise aggregation stops. | Mixed or stale outputs |
 
+## Revision after the GPT re-audit (spec "a2.2", approved by Jared 2026-11-28)
+
+Still no model run on seeds 2123-2152.
+
+| # | Change | GPT re-audit finding |
+|---|---|---|
+| 16 | The temporal holdout gates validity. The calibration at a horizon is INVALID if it has fewer than 2 origins, the holdout fit fails, the holdout AUC is <= 0.5 or the holdout calibration slope is <= 0. A layer head (including L0) failing the same check on its own target is dropped at that horizon, so its cells become unusable. With origins t-10 and t-5, h = 10 has one origin and is therefore always invalid in the gate (it was reported only already). | Failed holdout stayed `valid` |
+| 17 | The layer columns come from the layer universe, not from the year-t calibration. A layer missing at one horizon is NaN there only, and the primary column always exists. | An h = 0 layer failure erased later valid layers |
+| 18 | The manifest checks the exact cell grid: unique (rep, world, focal, horizon, i) keys, all three worlds, 3 distinct focal states per world, each with every horizon x window once. | Count-only manifest |
+
+Smoke check (seed base 9000): at 10 epochs the L0 head fails the holdout at h = 5, so those cells are unusable. At 60 epochs it passes (holdout AUC 0.81 at h = 1, 0.69 at h = 5). This is the intended conservative behaviour: an undertrained model FAILs D0 rather than producing numbers.
+
 ## Rules (all must pass at both h = 1 and h = 5)
 
 - **D0:** at least 24 of 30 reps are usable. A rep is usable when >= 2 of

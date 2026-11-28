@@ -312,7 +312,9 @@ def run_pilot_scenarios(
                 for q, f in enumerate(focal):
                     for o in T["names"]:
                         d_ = -float(oc[o][q] - ob[o][q])
-                        dh = -float(hc[o][q] - hb[o][q]) if h in T["bH"] else np.nan
+                        # heuristic sees only the graph at t: comparable at i = 0 only
+                        dh = (-float(hc[o][q] - hb[o][q]) if (h in T["bH"] and window_i == 0)
+                              else np.nan)
                         rows.append({
                             "label": sc["label"], "edited_focal": sc["focal_ccode"], "i": window_i,
                             "kind": sc["kind"], "layer": sc.get("layer", "all"),

@@ -292,7 +292,12 @@ def test_pilot_scenarios_run_and_remove_all_counts(world):
     rs = tp[(tp.kind == "remove_single") & (tp.n_partners_left > 0) & (tp.horizon == 0)]
     assert len(rs) and rs["delta"].notna().all()
     assert tp[tp.horizon == 0]["delta_heur"].isna().all()
-    assert tp[tp.horizon == 5]["delta_heur"].notna().any()
+    # default window i = 4: the t-only heuristic is not comparable (GPT re-audit)
+    assert tp["delta_heur"].isna().all() and tp["excess_heur"].isna().all()
+    s0 = [s_ for s_ in sc if s_["kind"] == "remove_single"][:2]
+    d0, _ = run_pilot_scenarios(enc, gru, ds, feats.by_year, s0, [fa], 5, horizons=(0, 5), window_i=0)
+    t0 = d0[d0.measure == "neg_p_partners"]
+    assert t0[t0.horizon == 5]["delta_heur"].notna().any()
     by = [s_ for s_ in sc if s_["kind"].startswith("bystander")]
     assert by and all(a not in (e[1], e[2]) for s_ in by for e in s_["edits"])
     assert all(len(s_["edits"]) <= 50 for s_ in by)
@@ -426,3 +431,34 @@ def test_fit_horizon_calibrations_walk_forward(world):
     assert sum("calibration INVALID" in str(x.message) for x in w) >= n_neg
     for c in cals.values():
         assert c.valid == (c.union.b > 0 and c.auc_union > 0.5 and c.union.converged)
+
+
+def _psd_embed(M: np.ndarray, D: int) -> torch.Tensor:
+    w, V = np.linalg.eigh(0.5 * (M + M.T))
+    idx = np.argsort(w)[::-1][:D]
+    return torch.as_tensor(V[:, idx] * np.sqrt(np.clip(w[idx], 0, None)), dtype=torch.float32)
+
+
+def test_oos_holdout_gates_validity(world):
+    """GPT re-audit: good pooled AUC with a failed temporal holdout must be
+    INVALID; a single origin (no holdout) must be INVALID too."""
+    from gnn_forecast.tie_outcomes import (fit_oos_calibrations, layer_adjacency, outcome_layers,
+                                           union_adjacency)
+    ds = world[0]
+    t = ds.years[-1]; h = 1
+    lay = outcome_layers(ds)
+
+    def U(y):
+        adj = {k: v for k, v in layer_adjacency(ds, y).items() if k in lay}
+        return union_adjacency(adj, ds.num_nodes).astype(float)
+    good_b, bad_b = t - 10, t - 5
+    N, D = ds.num_nodes, 8
+    roll_good = _psd_embed(U(good_b + h), D).unsqueeze(0)            # tracks ties at b+h
+    roll_bad = _psd_embed(1.0 - U(bad_b + h), D).unsqueeze(0)        # anti-tracks them
+    roll_bad = roll_bad * 0.3                                         # weaker, so pooled AUC > .5
+    cals, rep = fit_oos_calibrations({good_b: roll_good, bad_b: roll_bad}, ds, [h])
+    r = rep.iloc[0]
+    assert r.auc_pooled > 0.5 and r.holdout_auc < 0.5
+    assert not cals[h].valid and "holdout" in cals[h].reason
+    cals1, rep1 = fit_oos_calibrations({good_b: roll_good}, ds, [h])
+    assert not cals1[h].valid and "insufficient validation origins" in cals1[h].reason

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Indirect-effects gate, amendment 2 as revised after the GPT audit (spec
-a2.1, docs/INDIRECT_GATE_AMENDMENT2.md): fresh seeds 2123-2152,
+a2.2, docs/INDIRECT_GATE_AMENDMENT2.md): fresh seeds 2123-2152,
 replicate-level tests, layer-0 statistic, full-law horizon-matched truth,
 null placebo and untrained-encoder control, out-of-sample calibration, I3
 reported only, finite-metric usability and a run manifest. Original rules: docs/INDIRECT_GATE_SPEC.md and its amendment.
@@ -37,7 +37,7 @@ MIN_INFORMATIVE = 24      # of 30 reps (80%): fewer informative reps = FAIL
 
 
 def rep_level(per: pd.DataFrame, h: int):
-    """Spec a2.1: the replicate is the unit. A planted cell is usable if it
+    """Spec a2.2: the replicate is the unit. A planted cell is usable if it
     has >= 15 candidates, varying truth and FINITE metrics; a rep is usable
     if >= 2 of its 3 planted cells are usable AND its null and control
     rep-level values are finite (GPT audit fix: missing metrics no longer
@@ -75,7 +75,7 @@ def _wilcoxon(x, alternative):
 
 
 def verdict(per: pd.DataFrame, n_reps: int = 30):
-    """Spec a2.1 rules (docs/INDIRECT_GATE_AMENDMENT2.md). Any NaN statistic
+    """Spec a2.2 rules (docs/INDIRECT_GATE_AMENDMENT2.md). Any NaN statistic
     or fewer than MIN_INFORMATIVE informative reps = FAIL. I3 is reported
     only. Denominators are always printed."""
     rows, diag, reps = [], [], []
@@ -131,7 +131,8 @@ def check_manifest(per: pd.DataFrame, n_reps: int, seed_base: int, spec: str,
                    horizons=(1, 5, 10), windows=(0, 4)):
     """GPT audit fix: refuse mixed or stale outputs. Every rep must carry
     seed == seed_base + rep, one spec, one epoch setting, and the complete
-    cell set (3 worlds x 3 focal x horizons x windows)."""
+    exact cell grid: unique keys, 3 worlds x 3 DISTINCT focal states x
+    horizons x windows, each cell once."""
     errs = []
     if set(per.rep) != set(range(n_reps)):
         errs.append(f"reps {sorted(set(range(n_reps)) - set(per.rep))[:5]} missing")
@@ -142,11 +143,25 @@ def check_manifest(per: pd.DataFrame, n_reps: int, seed_base: int, spec: str,
         errs.append(f"spec values {sorted(set(per.spec))}, expected {spec}")
     if per[["encoder_epochs", "gru_epochs"]].drop_duplicates().shape[0] != 1:
         errs.append("mixed encoder/GRU epochs across reps")
-    need = 3 * 3 * len(horizons) * len(windows)
-    cnt = per.groupby("rep").size()
-    short = cnt[cnt != need]
-    if len(short):
-        errs.append(f"{len(short)} reps without the full {need} cells (e.g. rep {short.index[0]}: {short.iloc[0]})")
+    # exact cell grid, not counts (GPT re-audit): unique keys; every rep has
+    # the three worlds; every (rep, world) has exactly 3 distinct focal
+    # states, each with every horizon x window exactly once
+    key = ["rep", "world", "focal", "horizon", "i"]
+    dup = per.duplicated(key)
+    if dup.any():
+        errs.append(f"{int(dup.sum())} duplicate (rep, world, focal, horizon, i) rows")
+    grid = {(int(h), int(i)) for h in horizons for i in windows}
+    for r, g in per.groupby("rep"):
+        if set(g.world) != {"planted", "null", "control"}:
+            errs.append(f"rep {r}: worlds {sorted(set(g.world))}"); continue
+        for w, gw in g.groupby("world"):
+            if gw.focal.nunique() != 3:
+                errs.append(f"rep {r} {w}: {gw.focal.nunique()} distinct focal states, expected 3")
+            for f, gf in gw.groupby("focal"):
+                cells = set(zip(gf.horizon.astype(int), gf.i.astype(int)))
+                if cells != grid or len(gf) != len(grid):
+                    errs.append(f"rep {r} {w} focal {f}: cells {sorted(cells)} != {sorted(grid)}")
+    errs = errs[:10] + ([f"... {len(errs) - 10} more"] if len(errs) > 10 else [])
     if errs:
         raise SystemExit("manifest check failed: " + "; ".join(errs))
 

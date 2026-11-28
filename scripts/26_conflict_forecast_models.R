@@ -22,10 +22,12 @@
 # GNN training layer, so it appears in every model.
 # Metrics on the test rows: ROC-AUC and PR-AUC (average precision), for all
 # dyads and for politically relevant dyads (contig or major); differences vs
-# M0 and M2 - M1 with dyad bootstrap 95% intervals (500 draws, seed 123).
-# The bootstrap resamples TEST dyads with the fitted models held fixed, so
-# intervals reflect test-set sampling only, not estimation uncertainty
-# (narrower than a full refit bootstrap; read them as a lower bound).
+# M0 and M2 - M1 with bootstrap 95% intervals (500 draws, seed 123).
+# PRIMARY intervals (*_lo/*_hi) are state-clustered: resample states and keep
+# all test dyads among them (vertex bootstrap), so dyads sharing a state are
+# not treated as independent. The iid dyad bootstrap is kept as
+# *_lo_iid/*_hi_iid for comparison. Both hold the fitted models fixed, so
+# they reflect test-set sampling only, not estimation uncertainty.
 #
 # Inputs : data/processed/conflict_dyads.csv (script 24),
 #          outputs/conflict_forecast/emb_features_split{s}.csv.gz (script 25),
@@ -55,11 +57,24 @@ pr_auc <- function(y, p) {
   # average precision at DISTINCT score thresholds (GPT audit fix: tied
   # scores no longer depend on row order). AP = sum_k (R_k - R_{k-1}) P_k
   # over thresholds k in decreasing score order.
+  # O(n log n) (GPT re-audit): sort once, take cumulative counts at the last
+  # row of each tied-score block; identical to scanning every threshold.
   if (sum(y) == 0) return(NA_real_)
-  th <- sort(unique(p), decreasing = TRUE)
-  tp <- sapply(th, function(s) sum(y[p >= s])); n <- sapply(th, function(s) sum(p >= s))
+  o <- order(p, decreasing = TRUE); ys <- y[o]; ps <- p[o]
+  last <- c(ps[-1] != ps[-length(ps)], TRUE)
+  tp <- cumsum(ys)[last]; n <- seq_along(ys)[last]
   rec <- tp / sum(y); prec <- tp / n
   sum(diff(c(0, rec)) * prec)
+}
+# state-clustered (vertex) bootstrap draw (Jared, 2026-11-28): resample
+# STATES with replacement and keep every test dyad between drawn states,
+# repeated count(a) * count(b) times. Dyads that share a state move
+# together, so intervals respect dyadic dependence.
+vertex_draw <- function(c1, c2) {
+  st <- unique(c(c1, c2))
+  cnt <- table(factor(sample(st, length(st), replace = TRUE), levels = st))
+  w <- as.integer(cnt[as.character(c1)]) * as.integer(cnt[as.character(c2)])
+  rep(seq_along(c1), w)
 }
 
 cd <- read_csv("data/processed/conflict_dyads.csv", show_col_types = FALSE)
@@ -142,24 +157,31 @@ for (s in splits) {
     for (samp in c("all", "politically_relevant")) {
       keep <- if (samp == "all") rep(TRUE, nrow(test)) else (test$contig == 1 | test$major == 1)
       y <- test$onset_h[keep]; P <- lapply(pred, function(p) p[keep])
-      dy <- paste(test$ccode1[keep], test$ccode2[keep])
+      c1 <- test$ccode1[keep]; c2 <- test$ccode2[keep]
       met <- sapply(P, function(p) c(roc = roc_auc(y, p), pr = pr_auc(y, p)))
-      # dyad bootstrap of differences
-      bt <- replicate(n_boot, {
-        i <- sample.int(length(y), replace = TRUE)
+      boot_stats <- function(draw_fn) replicate(n_boot, {
+        i <- draw_fn()
         sapply(P, function(p) c(roc_auc(y[i], p[i]), pr_auc(y[i], p[i])))
       })
+      bt <- boot_stats(function() vertex_draw(c1, c2))                       # state-clustered
+      bi <- boot_stats(function() sample.int(length(y), replace = TRUE))     # iid dyads
+      q <- function(x, a) unname(quantile(x, a, na.rm = TRUE))
       for (m in names(forms)) {
         for (k in 1:2) {
           met_name <- c("roc_auc", "pr_auc")[k]
           d0 <- bt[k, m, ] - bt[k, "M0", ]; d1 <- bt[k, m, ] - bt[k, "M1", ]
+          e0 <- bi[k, m, ] - bi[k, "M0", ]; e1 <- bi[k, m, ] - bi[k, "M1", ]
           res[[length(res) + 1]] <- tibble(
             split = s, horizon = h, sample = samp, model = m, metric = met_name,
             value = met[k, m], n_test = length(y), n_events = sum(y),
+            n_states = length(unique(c(c1, c2))),
             diff_vs_M0 = met[k, m] - met[k, "M0"],
-            diff_vs_M0_lo = quantile(d0, .025, na.rm = TRUE), diff_vs_M0_hi = quantile(d0, .975, na.rm = TRUE),
+            diff_vs_M0_lo = q(d0, .025), diff_vs_M0_hi = q(d0, .975),
             diff_vs_M1 = met[k, m] - met[k, "M1"],
-            diff_vs_M1_lo = quantile(d1, .025, na.rm = TRUE), diff_vs_M1_hi = quantile(d1, .975, na.rm = TRUE))
+            diff_vs_M1_lo = q(d1, .025), diff_vs_M1_hi = q(d1, .975),
+            diff_vs_M0_lo_iid = q(e0, .025), diff_vs_M0_hi_iid = q(e0, .975),
+            diff_vs_M1_lo_iid = q(e1, .025), diff_vs_M1_hi_iid = q(e1, .975),
+            boot_na_share = mean(is.na(d1)))
         }
       }
     }

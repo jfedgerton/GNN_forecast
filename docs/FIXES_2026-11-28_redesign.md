@@ -119,3 +119,26 @@ The gate smoke test (seed base 9000, 10 epochs) takes about 40 s per rep.
 
 - R scripts 24 and 26, because there is no R in the container. GPT parsed both, and ran script 26 on a fixture.
 - Any real-data run.
+
+---
+
+# GPT re-audit of 7cf2a78: part (a), fixes before the go/no-go runs
+
+Jared approved the triage on 2026-11-28. Part (b), the set-level fixes, waits until after go/no-go.
+
+| # | Finding | Fix | Where |
+|---|---|---|---|
+| R1 | A failed temporal holdout stayed `valid` (pooled AUC 0.66, holdout AUC 0.03) | The holdout now gates validity. INVALID if there are < 2 origins, the holdout fit fails, holdout AUC <= 0.5 or holdout slope <= 0. Layer heads get the same check on their own targets and are dropped at that horizon if they fail. Real data with origins t-15, t-10, t-5 gives 2 origins at h = 10 | `tie_outcomes.fit_oos_calibrations` |
+| R2 | The pilot reported a finite `excess_heur` at i = 4 | The heuristic delta is NaN for i != 0 at the source, in both the sweep and the pilot | `isolation_ranking.py`, `isolation_pilot.py` |
+| R3 | An h = 0 layer failure erased later valid layer outcomes | The `build_spec` layer list comes from `outcome_layers()`. Missing horizons are NaN | `tie_outcomes.build_spec` |
+| R4 | The manifest checked counts only | Exact grid with unique keys and distinct focal states (spec a2.2) | script 23 |
+| R5 | AP was O(n^2) | Sorted cumulative counts at tied-score boundaries. It matches the threshold scan exactly on 200 random tied inputs (checked in Python, because there is no R here) | script 26 |
+| Call 2 | Dyadic dependence in the conflict intervals | A state-clustered (vertex) bootstrap is now the primary interval: states are resampled and all test dyads among them kept, weighted count(a) x count(b). iid dyad intervals are kept as `*_iid`. The 14b time limit is raised from 4 h to 12 h | script 26, `hpc/v4/14b_conflict_models.sh` |
+
+**Tests:** 82 passed, 3 skipped. New tests:
+
+- holdout gating (good pooled AUC with a bad holdout is INVALID; a single origin is INVALID);
+- the pilot heuristic is NaN at i = 4 and finite at i = 0;
+- the manifest rejects three copies of one focal state.
+
+**Not run here:** R script 26 (there is no R in the container). It needs a fixture run before Roar.

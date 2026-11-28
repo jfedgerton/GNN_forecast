@@ -82,7 +82,7 @@ def _fake_per(rng, n_reps=30, good=True):
                     for i in (0, 4):
                         pl = world == "planted"
                         rows.append(dict(world=world, rep=rep, seed=2123 + rep, seed_base=2123,
-                                         spec="a2.1", encoder_epochs=60, gru_epochs=100,
+                                         spec="a2.2", encoder_epochs=60, gru_epochs=100,
                                          focal=f, horizon=h, i=i, n_cand=40, truth_sd=0.01,
                                          n_closure=5, usable=True,
                                          mean_d_truth_low=-0.02 if (pl and good) else 0.0,
@@ -100,12 +100,12 @@ def _fake_per(rng, n_reps=30, good=True):
 
 
 def test_verdict_rep_level_pass_and_nan_reps_fail():
-    """Spec a2.1: the rep is the unit; reps with missing metrics are NOT
+    """Spec a2.2: the rep is the unit; reps with missing metrics are NOT
     usable, so 20 of 30 NaN reps fail D0 and I2 (GPT audit's false PASS)."""
     g = _g23()
     rng = np.random.default_rng(123)
     per = _fake_per(rng)
-    g.check_manifest(per, 30, 2123, "a2.1")
+    g.check_manifest(per, 30, 2123, "a2.2")
     v, _, reps = g.verdict(per)
     assert len(reps) == 60
     assert v.set_index("gate").loc["OVERALL", "passed"]
@@ -134,7 +134,16 @@ def test_manifest_rejects_wrong_seed_and_missing_cells():
     per = _fake_per(np.random.default_rng(1))
     bad = per.copy(); bad.loc[bad.rep == 3, "seed"] = 9012
     with pytest.raises(SystemExit):
-        g.check_manifest(bad, 30, 2123, "a2.1")
+        g.check_manifest(bad, 30, 2123, "a2.2")
     short = per[~((per.rep == 5) & (per.horizon == 10))]
     with pytest.raises(SystemExit):
-        g.check_manifest(short, 30, 2123, "a2.1")
+        g.check_manifest(short, 30, 2123, "a2.2")
+    # GPT re-audit: three copies of one focal replacing three distinct focals
+    # keeps the row count but must fail
+    rep_focal = per.copy()
+    m = rep_focal.rep == 7
+    first = rep_focal.loc[m, "focal"].iloc[0]
+    rep_focal.loc[m, "focal"] = first
+    with pytest.raises(SystemExit):
+        g.check_manifest(rep_focal, 30, 2123, "a2.2")
+    g.check_manifest(per, 30, 2123, "a2.2")          # the clean fixture passes

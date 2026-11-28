@@ -159,7 +159,10 @@ def _fake_members(tmp: Path, n: int, rng, perturb_cand: bool = False):
                                          delta_cd_fixed_centroid=eff + rng.normal(0, .05),
                                          focal_move=abs(eff) + 0.01, centroid_shift=0.01,
                                          cd_sd_base=1.0 / h, cd_sd_t=1.0,
-                                         delta_aff=rng.normal(0, .05)))
+                                         delta_aff=rng.normal(0, .05),
+                                         d_p_partners=-0.05 * eff + rng.normal(0, .002),
+                                         d_p_partners_heur=rng.normal(0, .001),
+                                         d_p_partners_mech=0.0))
         pd.DataFrame(rows).to_csv(tmp / f"member{m}_sweep_long.csv.gz", index=False)
 
 
@@ -185,7 +188,16 @@ def test_aggregate_ranks_and_flags(tmp_path):
     con = pd.read_csv(tmp_path / "isolation_contraction.csv", header=[0, 1], index_col=0)
     assert con.loc[10, ("sd_ratio_to_t", "mean")] == pytest.approx(0.1)
     integ = top[top.direction == "integrating"]
-    assert (integ["delta_cd_z0_mean"] < 0).all()
+    assert (integ["iso_p_partners_mean"] < 0).all()
+    assert "iso_p_partners_xheur_mean" in s.columns and "iso_p_partners_xmech_mean" in s.columns
+    # legacy statistic still runs
+    r2 = subprocess.run([sys.executable, str(ROOT / "scripts/19_aggregate_isolation_ranking.py"),
+                         "--in-dir", str(tmp_path), "--resample", "years", "--n-members", "4",
+                         "--top-k", "2", "--cow-membership", "none", "--stat", "delta_cd_z0",
+                         "--out-dir", str(tmp_path / "legacy")],
+                        capture_output=True, text=True, env={"PYTHONPATH": str(ROOT / "src"),
+                                                             "PATH": "/usr/bin:/bin"})
+    assert r2.returncode == 0, r2.stderr
 
 
 def test_aggregate_refuses_mismatched_candidates(tmp_path):
@@ -263,6 +275,19 @@ def test_pilot_scenarios_run_and_remove_all_counts(world):
     assert (r.n_edits_applied_t == deg).all()
     assert str(t) in r.n_edits_applied_by_year.iloc[0]
     assert set(b.measure) == set(d.measure)
+    # tie outcomes (redesign part 2): present, mechanical p_partners is 0 for
+    # own single removals (toggled partner excluded), heuristic NaN at h=0,
+    # bystander scenarios exist and never touch the focal state
+    tp = d[d.measure == "neg_p_partners"]
+    assert len(tp)
+    rs = tp[tp.kind == "remove_single"]
+    assert np.allclose(rs["delta_mech"].fillna(0), 0.0)
+    assert tp[tp.horizon == 0]["delta_heur"].isna().all()
+    assert tp[tp.horizon == 5]["delta_heur"].notna().any()
+    ed = d[(d.measure == "neg_exp_degree") & (d.kind == "remove_single") & (d.horizon == 0)]
+    assert (ed["delta_mech"] > 0).all()            # removal: less expected degree = more isolated
+    by = [s_ for s_ in sc if s_["kind"].startswith("bystander")]
+    assert by and all(a not in (e[1], e[2]) for s_ in by for e in s_["edits"])
 
 
 def test_layer_coverage_reports_layers_without_data_at_t():
@@ -297,3 +322,52 @@ def test_gate_aggregate_reads_null_world_label(tmp_path):
     assert "found planted=1 null=0" not in (r.stdout + r.stderr)
     per = pd.read_csv(tmp_path / "iso_gate_per_replicate.csv", keep_default_na=False)
     assert set(per.world) == {"planted", "null"}
+
+
+def test_sweep_tie_outcomes_columns_and_mechanics(world):
+    """Tie outcomes (redesign part 2): columns exist; the toggled partner is
+    excluded so the mechanical p_partners delta is 0; a focal removal lowers
+    mechanical expected degree by the baseline P of that dyad; batched GNN
+    deltas match a direct single-scenario computation."""
+    from gnn_forecast.feature_intervention import encode_history
+    from gnn_forecast.diagnostic_v3 import member_indices
+    from gnn_forecast.tie_outcomes import (build_spec, fit_calibration, outcomes_from_P,
+                                           prob_matrices, toggled_partner_mask)
+    from gnn_forecast.edge_intervention import _drop_dyads
+    ds, feats, enc, gru = world
+    t = ds.years[-1]
+    fa = CC0 + A
+    cand = build_candidates(ds, [fa], n_shared_per_layer=0, n_random_per_layer=0)
+    rem = cand[(cand.op == "remove") & ((cand.a_ccode == fa) | (cand.b_ccode == fa))].head(2)
+    oth = cand[(cand.op == "remove") & (cand.a_ccode != fa) & (cand.b_ccode != fa)].head(1)
+    sel = pd.concat([rem, oth])
+    long, _ = run_isolation_sweep(enc, gru, ds, feats.by_year, sel, seq_len=5,
+                                  config=SweepConfig(focal_ccodes=(fa,), windows=(0,),
+                                                     horizons=(1, 5)), verbose=False)
+    for c in ("d_p_partners", "d_p_partners_mech", "d_p_partners_heur", "d_exp_degree_mech",
+              "d_eig_cal", "d_exp_deg_pct_heur", "base_p_majors"):
+        assert c in long.columns
+    own = long[long.touches_focal]
+    assert np.allclose(own["d_p_partners_mech"], 0.0)
+    assert (own["d_exp_degree_mech"] < 0).all()
+    assert np.allclose(long[~long.touches_focal]["d_p_partners_mech"].fillna(0), 0.0)
+    # direct recomputation for the first candidate at h=1, window i=0
+    r = sel.iloc[0]
+    emb = encode_history(enc, ds, feats.by_year)
+    mem = sorted(member_indices(ds, t)); f = ds.ccode_to_idx[fa]
+    cal = fit_calibration(emb[t], ds, mem); spec = build_spec(ds, [f], cal)
+    win = torch.stack([emb[y] for y in ds.years[-5:]], 0)
+    snap = ds.snapshots[t]
+    ei = dict(snap.edge_indices); ew = dict(snap.edge_weights)
+    ei[r.layer], ew[r.layer] = _drop_dyads(ei[r.layer], ew[r.layer], [(int(r.a_idx), int(r.b_idx))],
+                                           torch.device("cpu"))
+    with torch.no_grad():
+        zt = enc(feats.by_year[t], ei, ew, dict(snap.layer_mask))
+    cw = win.clone(); cw[-1] = zt
+    rb = rollout_batched(gru, torch.stack([win, cw], 0), 1)[:, 0]
+    ex = toggled_partner_mask([(r.layer, int(r.a_idx), int(r.b_idx), "remove")], spec, [f])
+    ob = outcomes_from_P(*prob_matrices(rb[0], cal, mem, spec.focal_pos), spec, exclude=ex)
+    oc = outcomes_from_P(*prob_matrices(rb[1], cal, mem, spec.focal_pos), spec, exclude=ex)
+    got = long[(long.cand_id == r.cand_id) & (long.horizon == 1)].iloc[0]
+    for o in ("p_partners", "exp_degree", "eig_cal", "p_majors"):
+        np.testing.assert_allclose(got[f"d_{o}"], float(oc[o][0] - ob[o][0]), atol=1e-6)  # NaN==NaN

@@ -8,7 +8,17 @@ Uncertainty (--resample), same conventions as script 14:
   years : members are year-bootstrap replicates; sd is the SE and
           mean/sd is referred to t(n-1).
 
-Primary statistic: delta_cd_z0 (the focal state's change in centroid
+Primary statistic (--stat, redesign part 2, 2026-11-28): iso_p_partners =
+MINUS the change in calibrated P(tie) between the focal state and its
+untouched t-1 partners (gnn_forecast.tie_outcomes), in probability units,
+POSITIVE = more isolating. Calibration is fitted per member, so the units
+are comparable across members. Every tie outcome o is also reported as
+iso_o_xheur = -(d_o - d_o_heur), the effect in excess of the non-GNN
+heuristic tie model, and iso_o_xmech = -(d_o - d_o_mech), in excess of
+changing only the toggled dyad. --stat delta_cd_z0 reproduces the
+original (centroid-distance) ranking, kept as a documented negative result.
+
+Legacy statistic: delta_cd_z0 (the focal state's change in centroid
 distance in units of that member's cross-member SD of centroid distance in
 the ENCODED year t). Members are separately trained encoders whose
 embedding scales differ, so raw delta_cd is not averaged for inference; it
@@ -22,16 +32,16 @@ BASELINE centroid (the focal state's own movement). centroid_share =
 value near 1 means the effect comes from the centroid moving, not from the
 focal state moving.
 
-notable = BH-significant AND |mean delta_cd_z0| >= --min-effect (a
+notable = BH-significant AND |mean STAT| >= --min-effect (a
 reporting floor, default 0.1 SD). In seed mode the t-test measures
 consistency across seeds, so tiny deterministic effects can pass FDR; the
 floor keeps them out of the headline list.
 
 FDR: Benjamini-Hochberg within families focal x horizon x i x op x
 touches_focal (plus Benjamini-Yekutieli as a sensitivity check), on the
-test of mean delta_cd_z0 == 0.
+test of mean STAT == 0.
 
-Ranking: within each family, candidates are ranked by mean delta_cd_z0
+Ranking: within each family, candidates are ranked by mean STAT
 (descending = most ISOLATING for the focal state; ascending = most
 INTEGRATING). The top table and figures list a candidate as isolating
 only if its mean is > 0 and as integrating only if < 0. Figure labels end
@@ -67,9 +77,26 @@ import matplotlib.pyplot as plt
 FOCAL_NAMES = {2: "USA", 365: "Russia", 710: "China", 750: "India"}
 KEYS = ["cand_id", "i", "focal_ccode", "horizon"]
 META = ["cand_id", "layer", "op", "a_ccode", "b_ccode", "frame"]
-STAT = "delta_cd_z0"
-COLS = ["delta_cd_z0", "delta_cd", "delta_cd_fixed_centroid", "focal_move",
-        "centroid_shift", "delta_cd_z", "delta_aff"]
+STAT = "iso_p_partners"
+LEGACY_COLS = ["delta_cd_z0", "delta_cd", "delta_cd_fixed_centroid", "focal_move",
+               "centroid_shift", "delta_cd_z", "delta_aff"]
+COLS = list(LEGACY_COLS)
+
+
+def add_iso_columns(d: pd.DataFrame) -> list:
+    """Derive iso_o, iso_o_xheur, iso_o_xmech from the sweep's d_o columns.
+    Returns the new column names."""
+    new = []
+    outs = [c[2:] for c in d.columns if c.startswith("d_")
+            and not c.endswith("_mech") and not c.endswith("_heur")]
+    for o in outs:
+        d[f"iso_{o}"] = -d[f"d_{o}"]
+        new.append(f"iso_{o}")
+        if f"d_{o}_heur" in d:
+            d[f"iso_{o}_xheur"] = -(d[f"d_{o}"] - d[f"d_{o}_heur"]); new.append(f"iso_{o}_xheur")
+        if f"d_{o}_mech" in d:
+            d[f"iso_{o}_xmech"] = -(d[f"d_{o}"] - d[f"d_{o}_mech"]); new.append(f"iso_{o}_xmech")
+    return new
 
 
 def _load_uq_helpers():
@@ -101,11 +128,19 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--fdr-q", type=float, default=0.05)
     ap.add_argument("--sd-tol", type=float, default=1e-10)
-    ap.add_argument("--min-effect", type=float, default=0.1,
-                    help="reporting floor on |mean delta_cd_z0| for `notable`")
+    ap.add_argument("--stat", default="iso_p_partners",
+                    help="ranking statistic (positive = isolating): iso_<outcome>, "
+                         "iso_<outcome>_xheur, iso_<outcome>_xmech, or delta_cd_z0 (legacy)")
+    ap.add_argument("--min-effect", type=float, default=None,
+                    help="reporting floor on |mean STAT| for `notable` (default 0.1 for "
+                         "delta_cd_z0, 0.005 = half a percentage point for iso_* statistics)")
     ap.add_argument("--cow-membership", default="data/processed/cow_state_membership.csv")
     ap.add_argument("--out-dir", default=None)
     args = ap.parse_args()
+    global STAT, COLS
+    STAT = args.stat
+    if args.min_effect is None:
+        args.min_effect = 0.1 if STAT == "delta_cd_z0" else 0.005
 
     summarise_cells, fdr_by_family = _load_uq_helpers()
     in_dir = Path(args.in_dir)
@@ -133,6 +168,11 @@ def main() -> None:
             meta = d[META + ["n_years_changed", "i"]].drop_duplicates(["cand_id", "i"])
         sdh = d.drop_duplicates("horizon")[["horizon", "cd_sd_base", "cd_sd_t"]].copy()
         sdh["member"] = m; contraction.append(sdh)
+        iso = add_iso_columns(d)
+        if m == 0:
+            COLS = LEGACY_COLS + iso
+            if STAT not in COLS:
+                raise SystemExit(f"--stat {STAT} not available; have {COLS}")
         d = d[KEYS + COLS].copy()
         d["member"] = m
         parts.append(d)

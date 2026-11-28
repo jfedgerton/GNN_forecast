@@ -174,6 +174,39 @@ def main() -> None:
     checks = pd.DataFrame(checks)
     checks.to_csv(out / f"{args.tag}_pilot_checks.csv", index=False)
 
+    # Redesign part 2: tie-probability outcomes (neg_*; positive = more
+    # isolated) net of the mechanical and heuristic baselines, plus the
+    # bystander edits that do not touch the focal state.
+    tm = deltas[deltas.measure.str.startswith("neg_p_") | deltas.measure.isin(
+        ["neg_exp_degree", "neg_exp_deg_pct", "neg_eig_cal"])]
+    tsum = []
+    for (fc, m, h, wi), d in tm[tm.edited_focal == tm.focal_ccode].groupby(
+            ["focal_ccode", "measure", "horizon", "i"]):
+        ra = d[(d.kind == "remove_all") & (d.layer == "all")]
+        ah = d[d.kind == "add_hubs"]; ahm = ah[ah.q == ah.q.max()] if len(ah) else ah
+        rs = d[d.kind == "remove_single"]; as_ = d[d.kind == "add_single"]
+        row = {"focal": FOCAL_NAMES.get(fc, fc), "measure": m, "horizon": h, "i": wi}
+        for nm, x in (("remove_all", ra), ("add_hubs_max", ahm)):
+            for c in ("delta", "delta_mech", "delta_heur", "excess_mech", "excess_heur"):
+                row[f"{nm}_{c}"] = float(x[c].iloc[0]) if len(x) else np.nan
+        row["expected_sign_remove_all"] = bool(row["remove_all_delta"] > 0)
+        row["expected_sign_add_hubs"] = bool(row["add_hubs_max_delta"] < 0)
+        for nm, x, bad in (("single_remove", rs, lambda v: v < 0), ("single_add", as_, lambda v: v > 0)):
+            row[f"n_{nm}"] = len(x)
+            for c in ("delta", "excess_heur"):
+                v = x[c].dropna()
+                row[f"{nm}_wrong_sign_{c}"] = float(bad(v).mean()) if len(v) else np.nan
+            row[f"{nm}_median_abs_delta"] = float(x["delta"].abs().median()) if len(x) else np.nan
+        for kind in ("bystander_closure", "bystander_two_step", "bystander_far"):
+            b = tm[(tm.kind == kind) & (tm.edited_focal == fc) & (tm.focal_ccode == fc)
+                   & (tm.measure == m) & (tm.horizon == h) & (tm.i == wi)]
+            row[f"{kind}_mean_delta"] = float(b["delta"].mean()) if len(b) else np.nan
+            row[f"{kind}_mean_excess_heur"] = float(b["excess_heur"].mean()) if len(b) else np.nan
+            row[f"{kind}_n_edits"] = float(b["n_edits"].mean()) if len(b) else np.nan
+        tsum.append(row)
+    tsum = pd.DataFrame(tsum)
+    tsum.to_csv(out / f"{args.tag}_pilot_tie_summary.csv", index=False)
+
     # The direct artifact test: the edit is the ground truth. Removing every
     # own tie must not make the state look MORE embedded on cd.
     art = []
@@ -242,6 +275,7 @@ def main() -> None:
     print(base[base.horizon == 0].pivot_table(index="focal_ccode", columns="measure",
                                                values="pctile_among_members").round(1))
     print(art.round(3).to_string(index=False))
+    print(tsum[tsum.measure == "neg_p_partners"].round(3).to_string(index=False))
     print(agree.round(3).to_string(index=False))
 
 

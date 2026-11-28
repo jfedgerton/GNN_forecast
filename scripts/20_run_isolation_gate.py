@@ -51,13 +51,13 @@ def verdict(per: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         lb2 = wilson(k2, len(pl))[0]
         rows.append({"gate": "H2", "horizon": h, "stat": f"{k2}/{len(pl)} (LB {lb2:.3f})",
                      "threshold": "Wilson LB >= 0.5", "pass": bool(lb2 >= 0.5)})
-        p1 = stats.mannwhitneyu(pl.del_ah_z.dropna(), nu.del_ah_z.dropna(),
-                                alternative="greater").pvalue
-        rows.append({"gate": "N1", "horizon": h, "stat": f"p={p1:.2e}",
+        x1, y1 = pl.del_ah_z.dropna(), nu.del_ah_z.dropna()
+        p1 = stats.mannwhitneyu(x1, y1, alternative="greater").pvalue
+        rows.append({"gate": "N1", "horizon": h, "stat": f"p={p1:.2e} (n={len(x1)}/{len(y1)})",
                      "threshold": "one-sided MW p < 0.01", "pass": bool(p1 < 0.01)})
-        p2 = stats.mannwhitneyu(pl.min_a_core_add_z.dropna(), nu.min_a_core_add_z.dropna(),
-                                alternative="less").pvalue
-        rows.append({"gate": "N2", "horizon": h, "stat": f"p={p2:.2e}",
+        x2, y2 = pl.min_a_core_add_z.dropna(), nu.min_a_core_add_z.dropna()
+        p2 = stats.mannwhitneyu(x2, y2, alternative="less").pvalue
+        rows.append({"gate": "N2", "horizon": h, "stat": f"p={p2:.2e} (n={len(x2)}/{len(y2)})",
                      "threshold": "one-sided MW p < 0.01", "pass": bool(p2 < 0.01)})
         kn = int(((nu.del_ah_rank >= 1) & (nu.del_ah_rank <= 3)).sum())
         lo, hi = wilson(kn, len(nu))
@@ -68,6 +68,13 @@ def verdict(per: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
                          "value": f"{d.del_ah_z.median():.3f}"})
             diag.append({"horizon": h, "quantity": f"median min A-core add z ({w})",
                          "value": f"{d.min_a_core_add_z.median():.3f}"})
+        if "median_a_peri_add_z" in pl:
+            # H2 context (audit 2026-11-28): A-core non-ties outnumber A-periphery
+            # ones, so "best addition is A-core" can pass by base rate alone.
+            diag.append({"horizon": h, "quantity": "planted: median A-core add z / median A-periphery add z",
+                         "value": f"{pl.median_a_core_add_z.median():.3f} / {pl.median_a_peri_add_z.median():.3f}"})
+            diag.append({"horizon": h, "quantity": "planted: share of reps with median A-core < median A-periphery",
+                         "value": f"{(pl.median_a_core_add_z < pl.median_a_peri_add_z).mean():.3f}"})
         for i in sorted(per.i.unique()):
             if i == PRIMARY_I:
                 continue
@@ -91,8 +98,15 @@ def main() -> None:
     ap.add_argument("--aggregate-only", action="store_true")
     ap.add_argument("--encoder-epochs", type=int, default=60)
     ap.add_argument("--gru-epochs", type=int, default=100)
+    ap.add_argument("--threads", type=int, default=None,
+                    help="torch threads (default: OMP_NUM_THREADS or torch default)")
     ap.add_argument("--out-dir", default="outputs/isolation_gate")
     args = ap.parse_args()
+    import os
+    import torch as _t
+    _n = args.threads or (int(os.environ["OMP_NUM_THREADS"]) if os.environ.get("OMP_NUM_THREADS") else None)
+    if _n:
+        _t.set_num_threads(_n)
     out = Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
 
     if not args.aggregate_only:
@@ -110,7 +124,13 @@ def main() -> None:
                     flush=True)
         if args.rep_ids:
             return
+    expected = {f"rep_{w}_{r:03d}.csv" for w in ("planted", "null") for r in range(args.n_reps)}
     files = sorted(out.glob("rep_*.csv"))
+    extra = {f.name for f in files} - expected
+    missing = expected - {f.name for f in files}
+    if extra or missing:
+        raise SystemExit(f"rep files do not match --n-reps {args.n_reps}: "
+                         f"missing {sorted(missing)[:5]}, unexpected {sorted(extra)[:5]}")
     per = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
     n_pl = per[per.world == "planted"].rep.nunique(); n_nu = per[per.world == "null"].rep.nunique()
     if n_pl != args.n_reps or n_nu != args.n_reps:

@@ -155,6 +155,10 @@ def _fake_members(tmp: Path, n: int, rng, perturb_cand: bool = False):
                                          focal_ccode=f, horizon=h, forecast_year=2016 + h,
                                          cd_base=1.0, delta_cd=eff + rng.normal(0, .05),
                                          delta_cd_z=eff + rng.normal(0, .05),
+                                         delta_cd_z0=eff + rng.normal(0, .05),
+                                         delta_cd_fixed_centroid=eff + rng.normal(0, .05),
+                                         focal_move=abs(eff) + 0.01, centroid_shift=0.01,
+                                         cd_sd_base=1.0 / h, cd_sd_t=1.0,
                                          delta_aff=rng.normal(0, .05)))
         pd.DataFrame(rows).to_csv(tmp / f"member{m}_sweep_long.csv.gz", index=False)
 
@@ -177,6 +181,11 @@ def test_aggregate_ranks_and_flags(tmp_path):
     hit = s[(s.cand_id == "remove|L0|100|99")]
     assert (hit.fdr_bh == 1).all()
     assert (tmp_path / "fig_iso_top_USA_h10.png").exists()
+    assert (hit[hit.horizon == 10].notable == 1).all()
+    con = pd.read_csv(tmp_path / "isolation_contraction.csv", header=[0, 1], index_col=0)
+    assert con.loc[10, ("sd_ratio_to_t", "mean")] == pytest.approx(0.1)
+    integ = top[top.direction == "integrating"]
+    assert (integ["delta_cd_z0_mean"] < 0).all()
 
 
 def test_aggregate_refuses_mismatched_candidates(tmp_path):
@@ -245,8 +254,30 @@ def test_pilot_scenarios_run_and_remove_all_counts(world):
     t = ds.years[-1]; a = ds.ccode_to_idx[fa]
     deg = sum(dyad_exists(ds.snapshots[t].edge_indices[ln], a, x)
               for ln in ds.layer_names for x in range(ds.num_nodes) if x != a)
-    assert len(allrm["edits"]) == deg
+    union = {(ln, min(a, x), max(a, x)) for y in ds.years[-5:] for ln in ds.layer_names
+             for x in range(ds.num_nodes) if x != a
+             and dyad_exists(ds.snapshots[y].edge_indices[ln], a, x)}
+    assert len(allrm["edits"]) == len(union) >= deg
     d, b = run_pilot_scenarios(enc, gru, ds, feats.by_year, sc, [fa], 5, horizons=(0, 5))
     r = d[(d.label == allrm["label"]) & (d.horizon == 0)]
     assert (r.n_edits_applied_t == deg).all()
+    assert str(t) in r.n_edits_applied_by_year.iloc[0]
     assert set(b.measure) == set(d.measure)
+
+
+def test_layer_coverage_reports_layers_without_data_at_t():
+    from gnn_forecast.diagnostic_v3 import build_sparse_dataset
+    from gnn_forecast.isolation_ranking import layer_coverage
+    rows = []
+    for y in range(2000, 2011):
+        rows.append((1, 2, y)); rows.append((2, 3, y))
+    full = pd.DataFrame(rows, columns=["source_ccode", "target_ccode", "year"]); full["tie"] = 1.0
+    full.attrs["observed_years"] = list(range(2000, 2011))
+    short = full[full.year <= 2006].copy(); short.attrs["observed_years"] = list(range(2000, 2007))
+    cow = {(c, y) for c in (1, 2, 3) for y in range(2000, 2011)}
+    ds = build_sparse_dataset({"A": full, "B": short}, year_range=(2000, 2010), cow_set=cow)
+    cov = layer_coverage(ds).set_index("layer")
+    assert cov.loc["A", "in_ranking"] and not cov.loc["B", "in_ranking"]
+    assert cov.loc["B", "last_observed_year"] == 2006
+    c = build_candidates(ds, [1], n_shared_per_layer=0, n_random_per_layer=0)
+    assert set(c.layer) == {"A"}

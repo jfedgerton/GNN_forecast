@@ -15,6 +15,8 @@ mkdir -p logs outputs_v4
 set +u; source hpc/activate.sh; set -u
 python -c 'import torch, networkx, scipy, pandas, matplotlib' || { echo 'missing python deps in venv'; exit 1; }
 export PYTHONHASHSEED=123
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
+export MKL_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
 export PYTHONPATH=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/src:${PYTHONPATH:-}
 echo "Start: $(date)  commit: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 for RS in seed years; do

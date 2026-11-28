@@ -8,18 +8,36 @@ Uncertainty (--resample), same conventions as script 14:
   years : members are year-bootstrap replicates; sd is the SE and
           mean/sd is referred to t(n-1).
 
-Primary statistic: delta_cd_z (the focal state's change in centroid
-distance in units of that member's baseline cross-member SD at t+h).
-Members are separately trained encoders whose embedding scales differ, so
-raw delta_cd is not averaged for inference; it is still reported.
+Primary statistic: delta_cd_z0 (the focal state's change in centroid
+distance in units of that member's cross-member SD of centroid distance in
+the ENCODED year t). Members are separately trained encoders whose
+embedding scales differ, so raw delta_cd is not averaged for inference; it
+is still reported. A fixed (h = 0) scale is used so that GRU contraction
+at long horizons shows up as shrinking effects instead of being divided
+away; isolation_contraction.csv reports the baseline SD by horizon.
+
+Decomposition: delta_cd_fixed_centroid is the change in distance to the
+BASELINE centroid (the focal state's own movement). centroid_share =
+1 - |mean fixed-centroid change| / |mean delta_cd|, clipped to [0, 1]; a
+value near 1 means the effect comes from the centroid moving, not from the
+focal state moving.
+
+notable = BH-significant AND |mean delta_cd_z0| >= --min-effect (a
+reporting floor, default 0.1 SD). In seed mode the t-test measures
+consistency across seeds, so tiny deterministic effects can pass FDR; the
+floor keeps them out of the headline list.
 
 FDR: Benjamini-Hochberg within families focal x horizon x i x op x
 touches_focal (plus Benjamini-Yekutieli as a sensitivity check), on the
-test of mean delta_cd_z == 0.
+test of mean delta_cd_z0 == 0.
 
-Ranking: within each family, candidates are ranked by mean delta_cd_z
+Ranking: within each family, candidates are ranked by mean delta_cd_z0
 (descending = most ISOLATING for the focal state; ascending = most
-INTEGRATING). topk_share_* is the share of members in which the
+INTEGRATING). The top table and figures list a candidate as isolating
+only if its mean is > 0 and as integrating only if < 0. Figure labels end
+with the number of window years the tie was actually toggled (a tie that
+formed in t is toggled once even at i = 4); rank_*_fullwindow ranks only
+candidates toggled in every window year. topk_share_* is the share of members in which the
 candidate is in that member's own top-k in the same direction.
 
 Inputs : {in-dir}/*_sweep_long.csv.gz and *_candidates.csv (one per member)
@@ -28,6 +46,7 @@ Outputs (in --out-dir):
   isolation_ranking_top.csv         top-k per family and direction at
                                     the rank horizons
   isolation_significance_counts.csv FDR counts by family
+  isolation_contraction.csv         baseline SD by horizon / SD at t
   fig_iso_top_{focal}_h{h}.png      top-10 isolating / integrating bars
   fig_iso_horizons_{focal}.png      effect across horizons, top-5
   fig_iso_window_{focal}.png        effect vs window i, top-5
@@ -48,7 +67,9 @@ import matplotlib.pyplot as plt
 FOCAL_NAMES = {2: "USA", 365: "Russia", 710: "China", 750: "India"}
 KEYS = ["cand_id", "i", "focal_ccode", "horizon"]
 META = ["cand_id", "layer", "op", "a_ccode", "b_ccode", "frame"]
-COLS = ["delta_cd", "delta_cd_z", "delta_aff"]
+STAT = "delta_cd_z0"
+COLS = ["delta_cd_z0", "delta_cd", "delta_cd_fixed_centroid", "focal_move",
+        "centroid_shift", "delta_cd_z", "delta_aff"]
 
 
 def _load_uq_helpers():
@@ -80,6 +101,8 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--fdr-q", type=float, default=0.05)
     ap.add_argument("--sd-tol", type=float, default=1e-10)
+    ap.add_argument("--min-effect", type=float, default=0.1,
+                    help="reporting floor on |mean delta_cd_z0| for `notable`")
     ap.add_argument("--cow-membership", default="data/processed/cow_state_membership.csv")
     ap.add_argument("--out-dir", default=None)
     args = ap.parse_args()
@@ -103,14 +126,22 @@ def main() -> None:
         raise SystemExit("candidate sets differ across members (check --candidate-seed "
                          "and that every member used the same data)")
 
-    parts, meta = [], None
+    parts, meta, contraction = [], None, []
     for m, f in enumerate(files):
         d = pd.read_csv(f)
         if meta is None:
             meta = d[META + ["n_years_changed", "i"]].drop_duplicates(["cand_id", "i"])
+        sdh = d.drop_duplicates("horizon")[["horizon", "cd_sd_base", "cd_sd_t"]].copy()
+        sdh["member"] = m; contraction.append(sdh)
         d = d[KEYS + COLS].copy()
         d["member"] = m
         parts.append(d)
+    con = pd.concat(contraction, ignore_index=True)
+    con["sd_ratio_to_t"] = con["cd_sd_base"] / con["cd_sd_t"]
+    con.groupby("horizon")[["cd_sd_base", "cd_sd_t", "sd_ratio_to_t"]].agg(["mean", "min", "max"]) \
+        .to_csv(out / "isolation_contraction.csv")
+    print("Baseline cross-member SD of centroid distance, ratio to encoded year t:")
+    print(con.groupby("horizon")["sd_ratio_to_t"].describe()[["mean", "min", "max"]].round(3))
     long = pd.concat(parts, ignore_index=True)
     del parts
     long["cand_id"] = long["cand_id"].astype("category")
@@ -124,12 +155,25 @@ def main() -> None:
     summ["touches_focal"] = (summ["a_ccode"] == fc) | (summ["b_ccode"] == fc)
     summ["focal_name"] = fc.map(FOCAL_NAMES)
     fam = ["focal_ccode", "horizon", "i", "op", "touches_focal"]
-    summ["fdr_bh"] = fdr_by_family(summ, "delta_cd_z_p", fam, args.fdr_q, "bh")
-    summ["fdr_by"] = fdr_by_family(summ, "delta_cd_z_p", fam, args.fdr_q, "by")
-    summ["inference"] = ("year-bootstrap t(n-1), sd = SE" if args.resample == "years"
+    summ["fdr_bh"] = fdr_by_family(summ, f"{STAT}_p", fam, args.fdr_q, "bh")
+    summ["fdr_by"] = fdr_by_family(summ, f"{STAT}_p", fam, args.fdr_q, "by")
+    summ["inference"] = ("year-bootstrap of encoder training, t(n-1), sd = SE "
+                         "(GRU and sweep use the full data)" if args.resample == "years"
                          else "seed stability t (not sampling inference)")
-    summ["rank_isolating"] = summ.groupby(fam)["delta_cd_z_mean"].rank(ascending=False, method="min")
-    summ["rank_integrating"] = summ.groupby(fam)["delta_cd_z_mean"].rank(ascending=True, method="min")
+    summ["rank_isolating"] = summ.groupby(fam)[f"{STAT}_mean"].rank(ascending=False, method="min")
+    summ["rank_integrating"] = summ.groupby(fam)[f"{STAT}_mean"].rank(ascending=True, method="min")
+
+    summ["n_family"] = summ.groupby(fam)[f"{STAT}_mean"].transform("size")
+    full = summ["n_years_changed"] == summ["i"] + 1
+    summ["rank_isolating_fullwindow"] = (summ[full].groupby(fam)[f"{STAT}_mean"]
+                                         .rank(ascending=False, method="min"))
+    summ["rank_integrating_fullwindow"] = (summ[full].groupby(fam)[f"{STAT}_mean"]
+                                           .rank(ascending=True, method="min"))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cs = 1 - (summ["delta_cd_fixed_centroid_mean"].abs() / summ["delta_cd_mean"].abs())
+    summ["centroid_share"] = cs.clip(0, 1)
+    summ["notable"] = ((summ["fdr_bh"] == 1)
+                       & (summ[f"{STAT}_mean"].abs() >= args.min_effect)).astype(int)
 
     # Per-member top-k shares at the rank horizons
     lr = long[long["horizon"].isin(rank_h)].copy()
@@ -137,7 +181,7 @@ def main() -> None:
     lr = lr.merge(meta[["cand_id", "i", "op", "a_ccode", "b_ccode"]], on=["cand_id", "i"])
     lf = lr["focal_ccode"].astype(int)
     lr["touches_focal"] = (lr["a_ccode"] == lf) | (lr["b_ccode"] == lf)
-    g = lr.groupby(fam + ["member"])["delta_cd_z"]
+    g = lr.groupby(fam + ["member"])[STAT]
     lr["in_top_iso"] = g.rank(ascending=False, method="min") <= args.top_k
     lr["in_top_int"] = g.rank(ascending=True, method="min") <= args.top_k
     share = (lr.groupby(KEYS)[["in_top_iso", "in_top_int"]].mean()
@@ -149,29 +193,30 @@ def main() -> None:
 
     rk = summ[summ["horizon"].isin(rank_h)]
     top = pd.concat([
-        rk[rk["rank_isolating"] <= args.top_k].assign(direction="isolating",
+        rk[(rk["rank_isolating"] <= args.top_k) & (rk[f"{STAT}_mean"] > 0)].assign(direction="isolating",
                                                       rank=lambda d: d["rank_isolating"]),
-        rk[rk["rank_integrating"] <= args.top_k].assign(direction="integrating",
+        rk[(rk["rank_integrating"] <= args.top_k) & (rk[f"{STAT}_mean"] < 0)].assign(direction="integrating",
                                                         rank=lambda d: d["rank_integrating"]),
     ]).sort_values(fam + ["direction", "rank"])
     top["a_name"] = top["a_ccode"].map(lab); top["b_name"] = top["b_ccode"].map(lab)
     top.to_csv(out / "isolation_ranking_top.csv", index=False)
 
-    counts = (summ.groupby(fam).agg(n_tested=("delta_cd_z_p", lambda s: int(s.notna().sum())),
-                                    n_fdr_bh=("fdr_bh", "sum"), n_fdr_by=("fdr_by", "sum"),
-                                    n_bh_isolating=("fdr_bh", lambda s: int((s.astype(bool) & (summ.loc[s.index, "delta_cd_z_mean"] > 0)).sum())),
-                                    n_bh_integrating=("fdr_bh", lambda s: int((s.astype(bool) & (summ.loc[s.index, "delta_cd_z_mean"] < 0)).sum())))
+    counts = (summ.groupby(fam).agg(n_tested=(f"{STAT}_p", lambda s: int(s.notna().sum())),
+                                    n_fdr_bh=("fdr_bh", "sum"), n_notable=("notable", "sum"), n_fdr_by=("fdr_by", "sum"),
+                                    n_bh_isolating=("fdr_bh", lambda s: int((s.astype(bool) & (summ.loc[s.index, f"{STAT}_mean"] > 0)).sum())),
+                                    n_bh_integrating=("fdr_bh", lambda s: int((s.astype(bool) & (summ.loc[s.index, f"{STAT}_mean"] < 0)).sum())))
               .reset_index())
     counts["n_members"] = len(files); counts["resample"] = args.resample
     counts.to_csv(out / "isolation_significance_counts.csv", index=False)
 
     # ---------------- figures ----------------
-    se_div = np.sqrt(summ["delta_cd_z_n"]) if args.resample == "seed" else 1.0
-    summ["z_se"] = summ["delta_cd_z_sd"] / se_div
+    se_div = np.sqrt(summ[f"{STAT}_n"]) if args.resample == "seed" else 1.0
+    summ["z_se"] = summ[f"{STAT}_sd"] / se_div
     se_label = "±1.96 SE (seed: sd/√n)" if args.resample == "seed" else "±1.96 SE (bootstrap sd)"
 
     def lbl(r):
-        return f"{lab(r.a_ccode)}–{lab(r.b_ccode)} ({r.layer})"
+        yrs = f", {int(r.n_years_changed)}y" if hasattr(r, "n_years_changed") and pd.notna(r.n_years_changed) else ""
+        return f"{lab(r.a_ccode)}–{lab(r.b_ccode)} ({r.layer}{yrs})"
 
     pi = args.primary_i
     for f_cc, f_name in FOCAL_NAMES.items():
@@ -185,18 +230,19 @@ def main() -> None:
                 so = sh[sh["op"] == op]
                 for c_i, (direc, asc) in enumerate([("isolating", False), ("integrating", True)]):
                     ax = axes[r_i, c_i]
-                    s = so.sort_values("delta_cd_z_mean", ascending=asc).head(10)
+                    sgn = so[f"{STAT}_mean"] > 0 if not asc else so[f"{STAT}_mean"] < 0
+                    s = so[sgn].sort_values(f"{STAT}_mean", ascending=asc).head(10)
                     if s.empty:
                         ax.set_axis_off(); continue
                     y = np.arange(len(s))[::-1]
                     colors = ["#c0392b" if t else "#7f8c8d" for t in s["touches_focal"]]
-                    ax.barh(y, s["delta_cd_z_mean"], xerr=1.96 * s["z_se"], color=colors,
+                    ax.barh(y, s[f"{STAT}_mean"], xerr=1.96 * s["z_se"], color=colors,
                             ecolor="#333333", capsize=2)
                     ax.set_yticks(y); ax.set_yticklabels([lbl(r) for r in s.itertuples()], fontsize=8)
                     ax.axvline(0, color="black", lw=0.8)
                     ax.set_title(f"{'Deletions' if op == 'remove' else 'Additions'}: most {direc}",
                                  fontsize=10)
-                    ax.set_xlabel("Δ centroid distance (SD units)\npositive = more isolated")
+                    ax.set_xlabel("Δ centroid distance (SD at t)\npositive = more isolated")
             fig.suptitle(f"{f_name}: ties whose change most moves its embeddedness at t+{h}\n"
                          f"(window i={pi}; red = tie involves {f_name}; bars {se_label})", fontsize=11)
             fig.savefig(out / f"fig_iso_top_{f_name}_h{h}.png", dpi=200)
@@ -208,21 +254,21 @@ def main() -> None:
         fig_w, ax_w = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True, sharey=True)
         for k, op in enumerate(["remove", "add"]):
             pick = (sf[(sf["horizon"] == hmax) & (sf["op"] == op)]
-                    .sort_values("delta_cd_z_mean", ascending=False).head(5)["cand_id"].tolist())
+                    .sort_values(f"{STAT}_mean", ascending=False).head(5)["cand_id"].tolist())
             for cid in pick:
                 tr = sf[sf["cand_id"] == cid].sort_values("horizon")
                 r0 = tr.iloc[0]
-                ax_h[k].plot(tr["horizon"], tr["delta_cd_z_mean"], marker="o", label=lbl(r0))
+                ax_h[k].plot(tr["horizon"], tr[f"{STAT}_mean"], marker="o", label=lbl(r0))
                 tw = summ[(summ["focal_ccode"] == f_cc) & (summ["cand_id"] == cid)
                           & (summ["horizon"] == hmax)].sort_values("i")
-                ax_w[k].plot(tw["i"], tw["delta_cd_z_mean"], marker="o", label=lbl(r0))
+                ax_w[k].plot(tw["i"], tw[f"{STAT}_mean"], marker="o", label=lbl(r0))
             for ax, xl in ((ax_h[k], "Forecast horizon (years after t)"),
                            (ax_w[k], "Window i (tie toggled in t-i..t)")):
                 ax.axhline(0, color="black", lw=0.8)
                 ax.set_title("Deletions" if op == "remove" else "Additions", fontsize=10)
                 ax.set_xlabel(xl); ax.legend(fontsize=7)
-            ax_h[k].set_ylabel("Δ centroid distance (SD units)")
-            ax_w[k].set_ylabel("Δ centroid distance (SD units)")
+            ax_h[k].set_ylabel("Δ centroid distance (SD at t)")
+            ax_w[k].set_ylabel("Δ centroid distance (SD at t)")
             ax_w[k].set_xticks(sorted(summ["i"].unique()))
         fig_h.suptitle(f"{f_name}: top-5 isolating ties (at t+{hmax}, i={pi}) across horizons", fontsize=11)
         fig_w.suptitle(f"{f_name}: top-5 isolating ties (at t+{hmax}) by window length", fontsize=11)

@@ -42,15 +42,24 @@ from gnn_forecast.heterogeneous_model import HeterogeneousEncoder
 from gnn_forecast.isolation_ranking import rollout_batched, _layer_dyads
 
 SEED = 123
-MEASURES = ["cd", "neg_cos", "neg_aff", "neg_knn", "neg_dec_deg", "neg_dec_eig"]
+MEASURES = ["cd", "cd_fixed_centroid", "neg_cos", "neg_aff", "neg_knn", "neg_dec_deg",
+            "neg_dec_eig", "norm"]
+# "norm" (||z_f||) is a diagnostic, not an isolation measure: an inner-product
+# decoder lets a hub that loses ties shrink in norm, which can lower cd and
+# the affinity-type measures together. neg_cos and neg_knn ignore the norm.
+ISOLATION_MEASURES = [m for m in MEASURES if m != "norm"]
 
 
 def measures(z: torch.Tensor, members: List[int], focal_idx: List[int],
-             temperature: float = 0.5, k: int = 10) -> Dict[str, np.ndarray]:
-    """z: [N, D]. Returns {measure: array[F]}, positive = more isolated."""
+             temperature: float = 0.5, k: int = 10,
+             base_centroid: Optional[torch.Tensor] = None) -> Dict[str, np.ndarray]:
+    """z: [N, D]. Returns {measure: array[F]}, positive = more isolated
+    (except "norm"). cd_fixed_centroid is the distance to base_centroid
+    (the baseline members' centroid; defaults to this z's centroid)."""
     mem = torch.as_tensor(members, dtype=torch.long)
     zm = z[mem]
     centroid = zm.mean(0, keepdim=True)
+    bc = centroid if base_centroid is None else base_centroid.reshape(1, -1)
     out: Dict[str, List[float]] = {m: [] for m in MEASURES}
     zn = torch.nn.functional.normalize(z, dim=1)
     S = torch.sigmoid((zm @ zm.T) / temperature)
@@ -67,6 +76,8 @@ def measures(z: torch.Tensor, members: List[int], focal_idx: List[int],
     for f in focal_idx:
         others = mem[mem != f]
         out["cd"].append(float(torch.linalg.vector_norm(z[f] - centroid[0])))
+        out["cd_fixed_centroid"].append(float(torch.linalg.vector_norm(z[f] - bc[0])))
+        out["norm"].append(float(torch.linalg.vector_norm(z[f])))
         cos = zn[others] @ zn[f]
         out["neg_cos"].append(-float(cos.mean()))
         out["neg_aff"].append(-float((z[others] @ z[f]).mean()))
@@ -150,6 +161,8 @@ def run_pilot_scenarios(
     def z_at(win, roll, h):
         return win[-1] if h == 0 else roll[h - 1]
 
+    memt = torch.as_tensor(members_t, dtype=torch.long)
+    bcen = {h: z_at(base_win, base_roll, h)[memt].mean(0) for h in horizons}
     base_m = {h: measures(z_at(base_win, base_roll, h), members_t, fidx) for h in horizons}
     brows = []
     for h in horizons:
@@ -174,12 +187,14 @@ def run_pilot_scenarios(
     for sc in scenarios:
         win = base_win.clone()
         n_at_t = 0
+        applied: Dict[int, int] = {}
         for y in pert_years:
             snap = dataset.snapshots[y]
             mei, mew, n_app = _apply_edits_year(ei_y[y], ew_y[y], snap.layer_mask, mem_y[y],
                                                 sc["edits"], add_w[y], device)
             if y == t:
                 n_at_t = n_app
+            applied[y] = n_app
             if n_app == 0:
                 continue
             with torch.no_grad():
@@ -187,14 +202,15 @@ def run_pilot_scenarios(
                                                   dict(snap.layer_mask)).detach().cpu()
         roll = rollout_batched(gru, win.unsqueeze(0).to(device), H)[0].cpu()
         for h in horizons:
-            cm = measures(z_at(win, roll, h), members_t, fidx)
+            cm = measures(z_at(win, roll, h), members_t, fidx, base_centroid=bcen[h])
             for q, f in enumerate(focal):
                 for m in MEASURES:
                     rows.append({
-                        "label": sc["label"], "edited_focal": sc["focal_ccode"],
+                        "label": sc["label"], "edited_focal": sc["focal_ccode"], "i": window_i,
                         "kind": sc["kind"], "layer": sc.get("layer", "all"),
                         "q": sc.get("q", np.nan), "draw": sc.get("draw", 0),
                         "n_edits": len(sc["edits"]), "n_edits_applied_t": n_at_t,
+                        "n_edits_applied_by_year": " ".join(f"{y}:{n}" for y, n in applied.items()),
                         "horizon": h, "focal_ccode": f, "measure": m,
                         "base": float(base_m[h][m][q]), "delta": float(cm[m][q] - base_m[h][m][q]),
                     })
@@ -203,7 +219,8 @@ def run_pilot_scenarios(
 
 def build_pilot_scenarios(dataset: MultiplexTemporalDataset, focal_ccodes: Sequence[int],
                           fractions=(0.1, 0.25, 0.5, 0.75, 1.0), n_draws: int = 10,
-                          add_counts=(5, 10, 25, 50), seed: int = SEED) -> List[dict]:
+                          add_counts=(5, 10, 25, 50), n_single_add: int = 50,
+                          seed: int = SEED) -> List[dict]:
     """Bulk and dose-response edits on each focal state's own ties at t."""
     rng = np.random.default_rng(seed)
     t = dataset.years[-1]; snap = dataset.snapshots[t]
@@ -226,27 +243,42 @@ def build_pilot_scenarios(dataset: MultiplexTemporalDataset, focal_ccodes: Seque
         non = {ln: [x for x in members if x != f and (min(f, x), max(f, x)) not in dy[ln]]
                for ln in layers}
         allown = [(ln, a, b) for ln in layers for (a, b) in own[ln]]
+        # remove_all removes every own tie present in ANY of the last 5 years
+        # (t-4..t), so ties that lapsed before t are also gone in earlier
+        # window years; absent ties are no-ops in a given year.
+        own_win = {ln: set(own[ln]) for ln in layers}
+        for y in dataset.years[-5:]:
+            sn = dataset.snapshots[y]
+            for ln in layers:
+                if sn.layer_mask.get(ln, False):
+                    own_win[ln] |= {p for p in _layer_dyads(sn.edge_indices[ln]) if f in p}
+        own_win = {ln: sorted(v) for ln, v in own_win.items()}
         # 1. remove all ties, per layer and in every layer
         for ln in layers:
-            if own[ln]:
+            if own_win[ln]:
                 out.append({"label": f"{fc}_remove_all_{ln}", "focal_ccode": fc,
                             "kind": "remove_all", "layer": ln, "q": 1.0,
-                            "edits": [(ln, a, b, "remove") for a, b in own[ln]]})
+                            "edits": [(ln, a, b, "remove") for a, b in own_win[ln]]})
         out.append({"label": f"{fc}_remove_all_layers", "focal_ccode": fc, "kind": "remove_all",
                     "layer": "all", "q": 1.0,
-                    "edits": [(ln, a, b, "remove") for ln, a, b in allown]})
+                    "edits": [(ln, a, b, "remove") for ln in layers for a, b in own_win[ln]]})
         # 2. dose response: remove fraction q of own ties (all layers pooled)
         for q in fractions:
             draws = 1 if q >= 1.0 else n_draws
             for d in range(draws):
                 k = int(round(q * len(allown)))
-                pick = rng.choice(len(allown), size=k, replace=False) if k else []
+                if k == 0:
+                    continue   # too few own ties for this dose
+                pick = rng.choice(len(allown), size=k, replace=False)
                 out.append({"label": f"{fc}_remove_q{q}_d{d}", "focal_ccode": fc,
                             "kind": "remove_frac", "layer": "all", "q": q, "draw": d,
                             "edits": [(allown[p][0], allown[p][1], allown[p][2], "remove")
                                       for p in pick]})
         # 3. add n random new ties (layer chosen per tie, uniformly among layers)
+        n_possible = sum(len(non[ln]) for ln in layers)
         for n_add in add_counts:
+            if n_add > n_possible:
+                continue
             for d in range(n_draws):
                 edits = []
                 seen = set()
@@ -261,6 +293,19 @@ def build_pilot_scenarios(dataset: MultiplexTemporalDataset, focal_ccodes: Seque
                 out.append({"label": f"{fc}_add_random_n{n_add}_d{d}", "focal_ccode": fc,
                             "kind": "add_random", "layer": "all", "q": n_add, "draw": d,
                             "edits": edits})
+        # 3b. single-tie unit used by the ranking: every own tie removed alone,
+        #     and a seeded sample of single new own ties
+        for ln, a, b in allown:
+            out.append({"label": f"{fc}_remove_single_{ln}_{a}_{b}", "focal_ccode": fc,
+                        "kind": "remove_single", "layer": ln, "q": 1,
+                        "edits": [(ln, a, b, "remove")]})
+        pool = [(ln, x) for ln in layers for x in non[ln]]
+        if pool:
+            for q_ in rng.choice(len(pool), size=min(n_single_add, len(pool)), replace=False):
+                ln, x = pool[int(q_)]
+                out.append({"label": f"{fc}_add_single_{ln}_{x}", "focal_ccode": fc,
+                            "kind": "add_single", "layer": ln, "q": 1,
+                            "edits": [(ln, f, x, "add")]})
         # 4. add ties to the n highest-degree members, in every layer where absent
         for n_add in add_counts:
             tgt = [h for h in hubs if h != f][:n_add]

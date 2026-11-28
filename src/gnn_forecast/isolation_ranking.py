@@ -13,8 +13,16 @@ baseline rollout. For each focal state f and forecast horizon h:
                cd = Euclidean distance to the centroid of the COW members
                of year t (the members-only centroid used throughout).
                POSITIVE = f ends up MORE ISOLATED.
-  delta_cd_z = delta_cd / sd of the baseline cd across members at t+h
-               (comparable across focal states and horizons).
+  delta_cd_z0 = delta_cd / sd of the baseline cd across members in the
+               ENCODED year t. The empirical ranking statistic: comparable
+               across ensemble members (different embedding scales) and it
+               keeps any GRU contraction at long horizons visible.
+  delta_cd_z  = delta_cd / sd of the baseline cd across members at t+h.
+               Used only by the pre-registered simulation gate; it hides
+               contraction because the denominator shrinks with it.
+  delta_cd_fixed_centroid = change in the focal's distance to the BASELINE
+               centroid (focal movement only); delta_cd minus this is the
+               part due to the centroid moving.
   delta_aff  = change in the mean inner product z_f . z_j over members
                j != f (the decoder used in training; NEGATIVE = weaker
                forecast ties for f overall).
@@ -36,8 +44,8 @@ Window rules (per year y in t-i..t):
   - skipped if the toggle is a no-op in y (removing an absent tie or
     adding a present one).
   n_years_changed records how many years actually changed.
-Added ties take the median positive weight of layer L in that year (1.0
-if the layer-year is empty), so a weighted layer is not given an
+Added ties take the median weight of layer L's existing ties in that year
+(1.0 if the layer-year is empty), so a weighted layer is not given an
 unusually small or large tie.
 
 This is a model-based scenario projection, not a causal estimate.
@@ -107,7 +115,10 @@ def build_candidates(
     rows: List[dict] = []
     for ln in dataset.layer_names:
         if not snap.layer_mask.get(ln, False):
-            continue  # no data in this layer at t: no candidates
+            # No data in this layer at t: no candidates. A tie in a layer
+            # that ends before the GRU window cannot reach the forecast, so
+            # the layer is excluded and listed by layer_coverage().
+            continue
         dy = layer_dy[ln]
         for a, b in sorted(dy):
             rows.append({"layer": ln, "op": "remove", "a_idx": a, "b_idx": b,
@@ -169,6 +180,21 @@ def build_candidates(
     return cand.reset_index(drop=True)
 
 
+def layer_coverage(dataset: MultiplexTemporalDataset, seq_len: int = 5) -> pd.DataFrame:
+    """Per layer: last observed year and whether it has data at t and in each
+    GRU-window year. Layers without data at t contribute no candidates."""
+    t = dataset.years[-1]
+    win = dataset.years[-seq_len:]
+    rows = []
+    for ln in dataset.layer_names:
+        obs = [y for y in dataset.years if dataset.snapshots[y].layer_mask.get(ln, False)]
+        rows.append({"layer": ln, "last_observed_year": max(obs) if obs else None,
+                     "has_data_at_t": bool(dataset.snapshots[t].layer_mask.get(ln, False)),
+                     "window_years_with_data": " ".join(str(y) for y in win if y in obs),
+                     "in_ranking": bool(dataset.snapshots[t].layer_mask.get(ln, False))})
+    return pd.DataFrame(rows)
+
+
 # ---------------------------------------------------------------
 # Batched GRU rollout
 # ---------------------------------------------------------------
@@ -206,7 +232,8 @@ class SweepConfig:
 
 
 def _outcomes(z: torch.Tensor, members: List[int], focal_idx: List[int]):
-    """z: [..., N, D]. Returns (cd [..., F], cd_sd [...], aff [..., F])."""
+    """z: [..., N, D]. Returns (cd [..., F], cd_sd [...], aff [..., F],
+    centroid [..., 1, D], zf [..., F, D])."""
     mem = torch.as_tensor(members, dtype=torch.long)
     zm = z.index_select(-2, mem)
     centroid = zm.mean(dim=-2, keepdim=True)
@@ -220,7 +247,7 @@ def _outcomes(z: torch.Tensor, members: List[int], focal_idx: List[int]):
     self_dot = (zf * zf).sum(-1)
     is_mem = torch.tensor([f in set(members) for f in focal_idx], dtype=z.dtype)
     aff = (dots.sum(-1) - self_dot * is_mem) / (len(members) - is_mem)
-    return cd, cd_sd, aff
+    return cd, cd_sd, aff, centroid, zf
 
 
 def run_isolation_sweep(
@@ -237,7 +264,11 @@ def run_isolation_sweep(
     """Returns (long, audit).
 
     long : one row per candidate x window i x focal x horizon with
-           delta_cd, delta_cd_z, delta_aff, cd_base, n_years_changed.
+           delta_cd (raw), delta_cd_z (per-horizon baseline SD; used by the
+           pre-registered gate), delta_cd_z0 (SD at the encoded year t; the
+           empirical ranking statistic), delta_cd_fixed_centroid (focal
+           movement only), focal_move, centroid_shift, delta_aff,
+           cd_base, cd_sd_base (per horizon), cd_sd_t, n_years_changed.
     audit: one row per candidate x window with years changed / skipped.
     """
     if device is None:
@@ -266,7 +297,11 @@ def run_isolation_sweep(
     base_emb = encode_history(encoder, dataset, features_by_year, device=device)
     base_win = torch.stack([base_emb[y] for y in gru_years], dim=0)       # [K, N, D]
     base_roll = rollout_batched(gru, base_win.unsqueeze(0).to(device), H)[0].cpu()
-    b_cd, b_sd, b_aff = _outcomes(base_roll, members_t, focal_idx)       # [H, F], [H], [H, F]
+    b_cd, b_sd, b_aff, b_cen, b_zf = _outcomes(base_roll, members_t, focal_idx)  # [H,F],[H],[H,F],[H,1,D],[H,F,D]
+    # Fixed scale: cross-member SD of cd in the ENCODED last year t (h = 0).
+    # Unlike the per-horizon SD it does not shrink if the GRU contracts, so
+    # delta_cd_z0 keeps long-horizon shrinkage visible (audit B, 2026-11-28).
+    sd0 = float(_outcomes(base_win[-1], members_t, focal_idx)[1].item())
 
     # Per-year cached inputs
     ei_y = {y: {k: v.to(device) for k, v in dataset.snapshots[y].edge_indices.items()}
@@ -292,11 +327,18 @@ def run_isolation_sweep(
             return
         W = torch.stack([p[2] for p in pending], dim=0).to(device)        # [B, K, N, D]
         roll = rollout_batched(gru, W, H).cpu()                             # [B, H, N, D]
-        cd, sd, aff = _outcomes(roll, members_t, focal_idx)                # [B,H,F], [B,H], [B,H,F]
+        cd, sd, aff, cen, zf = _outcomes(roll, members_t, focal_idx)       # [B,H,F], [B,H], [B,H,F]
         B = len(pending); F = len(focal); nH = len(hz)
         hk = np.array(hz) - 1
         d_cd = (cd[:, hk, :] - b_cd[hk].unsqueeze(0)).numpy()            # [B, nH, F]
         d_aff = (aff[:, hk, :] - b_aff[hk].unsqueeze(0)).numpy()
+        # decomposition: focal movement vs centroid movement
+        zf_h = zf[:, hk]; bzf_h = b_zf[hk].unsqueeze(0)                    # [B,nH,F,D]
+        d_fixc = (torch.linalg.vector_norm(zf_h - b_cen[hk].unsqueeze(0), dim=-1)
+                  - b_cd[hk].unsqueeze(0)).numpy()                         # focal moves, centroid fixed
+        f_move = torch.linalg.vector_norm(zf_h - bzf_h, dim=-1).numpy()   # [B,nH,F]
+        c_shift = torch.linalg.vector_norm(cen[:, hk, 0] - b_cen[hk, 0].unsqueeze(0), dim=-1).numpy()  # [B,nH]
+        c_shift = np.repeat(c_shift[:, :, None], F, axis=2)
         sdv = b_sd[hk].numpy()                                             # [nH]
         with np.errstate(divide="ignore", invalid="ignore"):
             d_z = np.where(sdv[None, :, None] > 0, d_cd / sdv[None, :, None], np.nan)
@@ -313,7 +355,11 @@ def run_isolation_sweep(
             "horizon": np.tile(np.repeat(np.array(hz), F), B),
             "forecast_year": t + np.tile(np.repeat(np.array(hz), F), B),
             "cd_base": np.tile(b_cd[hk].numpy().reshape(-1), B),
+            "cd_sd_base": np.tile(np.repeat(sdv, F), B), "cd_sd_t": sd0,
             "delta_cd": d_cd.reshape(-1), "delta_cd_z": d_z.reshape(-1),
+            "delta_cd_z0": d_cd.reshape(-1) / sd0 if sd0 > 0 else np.nan,
+            "delta_cd_fixed_centroid": d_fixc.reshape(-1),
+            "focal_move": f_move.reshape(-1), "centroid_shift": c_shift.reshape(-1),
             "delta_aff": d_aff.reshape(-1),
         }))
         pending.clear()

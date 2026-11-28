@@ -119,6 +119,11 @@ class GateRow:
     best_add_z: float        # min delta_cd_z over all additions
     best_add_is_a_core: bool
     min_a_core_add_z: float  # min delta_cd_z over A-core additions
+    # Diagnostics added after the pre-registration (reported, never gated):
+    median_a_core_add_z: float = float("nan")
+    median_a_peri_add_z: float = float("nan")
+    n_a_core_adds: int = 0
+    n_a_peri_adds: int = 0
 
 
 def run_replicate(world: str, rep: int, encoder_epochs: int = 60,
@@ -149,6 +154,9 @@ def run_replicate(world: str, rep: int, encoder_epochs: int = 60,
         adds = d[d["op"] == "add"]
         a_core = adds[((adds["a_ccode"] == fa) & adds["b_ccode"].isin(core_cc))
                       | ((adds["b_ccode"] == fa) & adds["a_ccode"].isin(core_cc))]
+        peri_cc = set(range(CC0 + N_CORE, CC0 + N_CORE + N_PERI)) - {fa}
+        a_peri = adds[((adds["a_ccode"] == fa) & adds["b_ccode"].isin(peri_cc))
+                      | ((adds["b_ccode"] == fa) & adds["a_ccode"].isin(peri_cc))]
         best = adds.loc[adds["delta_cd_z"].idxmin()]
         best_is = (((best["a_ccode"] == fa) and (best["b_ccode"] in core_cc))
                    or ((best["b_ccode"] == fa) and (best["a_ccode"] in core_cc)))
@@ -159,5 +167,8 @@ def run_replicate(world: str, rep: int, encoder_epochs: int = 60,
             n_deletions=int(len(dels)),
             best_add_z=float(best["delta_cd_z"]), best_add_is_a_core=bool(best_is),
             min_a_core_add_z=float(a_core["delta_cd_z"].min()) if len(a_core) else np.nan,
+            median_a_core_add_z=float(a_core["delta_cd_z"].median()) if len(a_core) else np.nan,
+            median_a_peri_add_z=float(a_peri["delta_cd_z"].median()) if len(a_peri) else np.nan,
+            n_a_core_adds=int(len(a_core)), n_a_peri_adds=int(len(a_peri)),
         ))
     return out, long

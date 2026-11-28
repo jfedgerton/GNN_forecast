@@ -16,6 +16,7 @@ Outputs (in --out-dir, file stem = --tag):
   {tag}_candidates.csv      candidate table (identical across members)
   {tag}_sweep_long.csv.gz   candidate x i x focal x horizon deltas
   {tag}_audit.csv           years changed / skipped per candidate x i
+  {tag}_layer_coverage.csv  which layers have data at t (others have no candidates)
   {tag}_run_info.json       timing and settings
 """
 from __future__ import annotations
@@ -38,7 +39,7 @@ from gnn_forecast.heterogeneous_model import (
     HeterogeneousEncoder, HeterogeneousEncoderConfig,
 )
 from gnn_forecast.isolation_ranking import (
-    SweepConfig, build_candidates, run_isolation_sweep,
+    SweepConfig, build_candidates, layer_coverage, run_isolation_sweep,
 )
 from gnn_forecast.node_features import load_node_features
 
@@ -98,6 +99,8 @@ def main() -> None:
     if enc_payload["num_nodes"] != dataset.num_nodes:
         raise SystemExit(f"encoder has {enc_payload['num_nodes']} nodes, dataset has "
                          f"{dataset.num_nodes}; build the dataset with the same inputs")
+    if enc_payload.get("ccode_to_idx") and {int(k): int(v) for k, v in enc_payload["ccode_to_idx"].items()} != dataset.ccode_to_idx:
+        raise SystemExit("encoder node index (ccode_to_idx) differs from the dataset's")
 
     if args.gru:
         gp = torch.load(args.gru, map_location="cpu", weights_only=False)
@@ -124,6 +127,12 @@ def main() -> None:
     cand = build_candidates(dataset, focal, n_shared_per_layer=args.n_shared,
                             n_random_per_layer=args.n_random, seed=args.candidate_seed)
     cand.to_csv(out / f"{args.tag}_candidates.csv", index=False)
+    cov = layer_coverage(dataset, seq_len)
+    cov.to_csv(out / f"{args.tag}_layer_coverage.csv", index=False)
+    dropped = cov[~cov["in_ranking"]]
+    if len(dropped):
+        print("  NOTE layers with no data at t are NOT in the ranking: "
+              + ", ".join(f"{r.layer} (last year {r.last_observed_year})" for r in dropped.itertuples()))
     print(f"Candidates: {len(cand)} "
           f"({(cand.op == 'remove').sum()} removals, {(cand.op == 'add').sum()} additions; "
           f"frames {cand.frame.value_counts().to_dict()})")

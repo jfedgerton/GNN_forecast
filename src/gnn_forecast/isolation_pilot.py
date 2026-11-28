@@ -159,9 +159,16 @@ def run_pilot_scenarios(
     horizons: Sequence[int] = (0, 1, 5, 10),
     device: Optional[torch.device] = None,
     tie_outcomes: bool = True,
+    tie_cache: Optional[dict] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """scenarios: dicts with keys label, focal_ccode, kind, layer, q, draw,
-    edits (list of (layer, a_idx, b_idx, op), defined at t).
+    edits (list of (layer, a_idx, b_idx, op), defined at t), and optionally
+    mask_edits: the edits whose dyads are dropped from both arms of the tie
+    outcomes (default: edits). Set-level interactions use it so that a single
+    tie and its set are scored on the same untouched partners.
+    tie_cache: optional dict reused across calls with the same models and
+    data; holds the calibrations and the heuristic model so repeated calls
+    (greedy set search) do not refit them.
 
     Returns (deltas, baseline). deltas: one row per scenario x horizon x
     measured focal x measure, with delta (cf - base) and n_edits_applied at t.
@@ -208,18 +215,24 @@ def run_pilot_scenarios(
                               "pctile_among_members": float((vals <= base_m[h][m][q]).mean() * 100)})
     tie = None
     if tie_outcomes:
-        cal_t = fit_calibration(base_win[-1], dataset, members_t)
         hpos = [h for h in horizons if h > 0]
-        cals = {0: cal_t}
-        if hpos:
+        cache = tie_cache if tie_cache is not None else {}
+        if "cals" not in cache:
+            cache["cals"] = {0: fit_calibration(base_win[-1], dataset, members_t)}
+        cals = cache["cals"]
+        need = [h for h in hpos if h not in cals]
+        if need:
             cals.update(fit_horizon_calibrations({y: e.cpu() for y, e in base_emb.items()},
-                                                 gru.cpu(), dataset, hpos, seq_len=seq_len))
+                                                 gru.cpu(), dataset, need, seq_len=seq_len))
             gru.to(device)
+        cal_t = cals[0]
         spec = build_spec(dataset, fidx, cal_t)
         spec_all = build_spec(dataset, members_t, cal_t)
         tnames = outcome_names(spec.layers)
         adj_t = layer_adjacency(dataset, t)
-        hm = HeuristicTieModel(dataset, hpos) if hpos else None
+        if hpos and not set(hpos) <= set(cache.get("hm_h", ())):
+            cache["hm"] = HeuristicTieModel(dataset, hpos); cache["hm_h"] = tuple(hpos)
+        hm = cache.get("hm") if hpos else None
         bP = {h: prob_matrices(z_at(base_win, base_roll, h), cals[h], members_t, spec.focal_pos)
               for h in horizons}
         bH = dict(zip(hpos, predict_many(hm, adj_t, hpos))) if hm else {}
@@ -265,8 +278,9 @@ def run_pilot_scenarios(
         if tie is not None:
             T = tie
             eff = _effective_edits_t(sc["edits"], T["adj_t"], T["mem_t"])
-            ex = toggled_partner_mask(sc["edits"], T["spec"], fidx)
-            dr = toggled_dyad_mask(sc["edits"], T["spec"])
+            mk = sc.get("mask_edits", sc["edits"])
+            ex = toggled_partner_mask(mk, T["spec"], fidx)
+            dr = toggled_dyad_mask(mk, T["spec"])
             n_left = (T["spec"].partners & ~ex).sum(-1).tolist()
             adj_cf = apply_edits_adj(T["adj_t"], eff)
             hpos = sorted(T["bH"])

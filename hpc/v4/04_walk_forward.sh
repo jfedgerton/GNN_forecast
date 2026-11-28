@@ -27,6 +27,6 @@ python scripts/08_run_walk_forward.py \
 # formation, dissolution); asserts overall AUC matches 08
 python scripts/08b_walk_forward_baselines.py \
     --split-years 1985 1990 1995 2000 2005 --horizons 5 10 15 20 \
-    --forecasts-dir outputs_v4/walk_forward/forecasts \
+    --forecasts-dir outputs_v4/walk_forward/forecasts --formation-definition common \
     --gnn-backtest outputs_v4/walk_forward/walk_forward_backtest.csv --out-dir outputs_v4/walk_forward
 echo "Done: $(date)"

@@ -109,7 +109,11 @@ def _load_sparse_layer(path: Path) -> pd.DataFrame:
     df["source_ccode"] = df["source_ccode"].astype(int)
     df["target_ccode"] = df["target_ccode"].astype(int)
     df["tie"] = df["tie"].astype(float)
+    # Coverage is recorded BEFORE zeros are dropped (GPT audit P1-2): a year
+    # with rows that are all zero is an OBSERVED empty graph, not a gap.
+    observed_years = set(int(y) for y in df["year"].unique())
     df = df[df["tie"] > 0].reset_index(drop=True)
+    df.attrs["observed_years"] = observed_years
     return df
 
 
@@ -187,7 +191,9 @@ def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
     src = pd.MultiIndex.from_arrays([df["source_ccode"].astype(int), df["year"].astype(int)])
     tgt = pd.MultiIndex.from_arrays([df["target_ccode"].astype(int), df["year"].astype(int)])
     keep = src.isin(idx) & tgt.isin(idx)
-    return df[keep].reset_index(drop=True)
+    out = df[keep].reset_index(drop=True)
+    out.attrs = dict(df.attrs)   # carry observed_years explicitly
+    return out
 
 
 def symmetrize_edge_index(
@@ -244,8 +250,13 @@ def build_sparse_dataset(
 
     # Year set
     all_years: set[int] = set()
-    for df in layer_dfs.values():
-        all_years |= set(df["year"].unique())
+    observed: Dict[str, set] = {}
+    for ln_, df in layer_dfs.items():
+        obs = df.attrs.get("observed_years")
+        # Without recorded coverage (positive-only file or old caller), fall
+        # back to years that have at least one positive tie.
+        observed[ln_] = set(int(y) for y in (obs if obs is not None else df["year"].unique()))
+        all_years |= set(int(y) for y in df["year"].unique())
     if year_range is not None:
         years = sorted(y for y in range(year_range[0], year_range[1] + 1)
                        if y in all_years)
@@ -266,7 +277,8 @@ def build_sparse_dataset(
             if len(year_df) == 0:
                 edge_indices[ln] = torch.zeros(2, 0, dtype=torch.long)
                 edge_weights[ln] = torch.zeros(0)
-                layer_mask[ln] = False
+                # observed but empty -> available (an empty graph); absent -> gap
+                layer_mask[ln] = year in observed[ln]
                 continue
             src = year_df["source_ccode"].map(ccode_to_idx)
             tgt = year_df["target_ccode"].map(ccode_to_idx)
@@ -277,7 +289,7 @@ def build_sparse_dataset(
             if len(src) == 0:
                 edge_indices[ln] = torch.zeros(2, 0, dtype=torch.long)
                 edge_weights[ln] = torch.zeros(0)
-                layer_mask[ln] = False
+                layer_mask[ln] = year in observed[ln]
                 continue
             # Degree features are computed from the ONE-WAY list (one row
             # per dyad), because compute_degree_features already credits

@@ -23,7 +23,8 @@ For each, GNN minus primary baseline with a paired bootstrap 95% CI
 (1000 resamples of positives and negatives, seed 123). Caveat: dyads
 share nodes, so iid dyad resampling understates variance; the CIs are
 per cell (no multiplicity control) and descriptive, not a coded gate.
-Formation/dissolution use only layers observed at both years.
+Formation/dissolution: positives, negatives and baseline scores all use
+one layer universe (--formation-definition common | first_ever).
 
 Outputs (in --out-dir):
   walk_forward_eval_by_pair_set.csv   one row per split x h x eval x scorer
@@ -55,10 +56,10 @@ def filter_layer_to_cow(df: pd.DataFrame, cow_set: set) -> pd.DataFrame:
     return _f(df, cow_set)
 
 
-def adjacency_any(snap, n: int) -> np.ndarray:
+def adjacency_any(snap, n: int, layers=None) -> np.ndarray:
     a = np.zeros((n, n), dtype=np.float64)
     for ln, ok in snap.layer_mask.items():
-        if not ok:
+        if not ok or (layers is not None and ln not in layers):
             continue
         ei = snap.edge_indices[ln].numpy()
         if ei.size:
@@ -68,10 +69,10 @@ def adjacency_any(snap, n: int) -> np.ndarray:
     return a
 
 
-def adjacency_count(snap, n: int) -> np.ndarray:
+def adjacency_count(snap, n: int, layers=None) -> np.ndarray:
     c = np.zeros((n, n), dtype=np.float64)
     for ln, ok in snap.layer_mask.items():
-        if not ok:
+        if not ok or (layers is not None and ln not in layers):
             continue
         ei = snap.edge_indices[ln].numpy()
         if ei.size:
@@ -80,6 +81,20 @@ def adjacency_count(snap, n: int) -> np.ndarray:
             c += np.maximum(layer, layer.T)
     np.fill_diagonal(c, 0.0)
     return c
+
+
+def baseline_scores(ds, split: int, n: int, rand: np.ndarray, layers=None) -> dict:
+    """Baseline score matrices from data at or before `split`, using only
+    `layers` (None = every layer observed that year)."""
+    snap_t = ds.snapshots[split]
+    a_any = adjacency_any(snap_t, n, layers)
+    a_cnt = adjacency_count(snap_t, n, layers)
+    recent = [y for y in range(split - 4, split + 1) if y in ds.snapshots]
+    rec = sum(adjacency_any(ds.snapshots[y], n, layers) for y in recent) / max(len(recent), 1)
+    deg = a_any.sum(axis=1)
+    return {"persistence": a_any, "layer_count": a_cnt, "recency_5y": rec,
+            "degree_product": np.outer(deg, deg), "common_nbrs": a_any @ a_any,
+            "random": rand}
 
 
 def merged_on_layers(snap, layers) -> torch.LongTensor:
@@ -106,6 +121,9 @@ def main() -> None:
     ap.add_argument("--gnn-backtest", default=None,
                     help="walk_forward_backtest.csv from 08; used to assert overall AUC matches")
     ap.add_argument("--n-neg", type=int, default=1000)
+    ap.add_argument("--formation-definition", choices=["common", "first_ever"], default="common",
+                    help="common: within layers observed at both years (default); "
+                         "first_ever: union of layers, dyad never tied up to split")
     ap.add_argument("--out-dir", default="outputs_v4/walk_forward")
     args = ap.parse_args()
 
@@ -139,18 +157,15 @@ def main() -> None:
             print(f"  SKIP split {split}: not in dataset years")
             continue
         snap_t = ds.snapshots[split]
-        a_any = adjacency_any(snap_t, n)
-        a_cnt = adjacency_count(snap_t, n)
-        recent = [y for y in range(split - 4, split + 1) if y in ds.snapshots]
-        rec = sum(adjacency_any(ds.snapshots[y], n) for y in recent) / max(len(recent), 1)
-        deg = a_any.sum(axis=1)
         rand = rng_rand.random((n, n)); rand = (rand + rand.T) / 2
-        scores = {
-            "persistence": a_any, "layer_count": a_cnt, "recency_5y": rec,
-            "degree_product": np.outer(deg, deg), "common_nbrs": a_any @ a_any,
-            "random": rand,
-        }
+        scores = baseline_scores(ds, split, n, rand)          # overall: all layers
         split_edges = _merge_edge_indices(snap_t, torch.device("cpu"))
+        ever_before = None
+        if args.formation_definition == "first_ever":
+            ever = [merged_on_layers(ds.snapshots[y], ds.layer_names)
+                    for y in ds.years if y <= split]
+            ever = [e for e in ever if e.numel()]
+            ever_before = torch.cat(ever, dim=1) if ever else torch.zeros(2, 0, dtype=torch.long)
         for h in args.horizons:
             ty = split + h
             if ty not in ds.snapshots:
@@ -173,25 +188,40 @@ def main() -> None:
             pr = sample_auc_pairs(target, n, n_neg=args.n_neg, node_mask=mm)
             if pr is not None:
                 pair_sets["overall"] = pr
-            # formation / dissolution use ONLY layers observed at both split
-            # and target year, so a layer's coverage gap (e.g. Kinne DCA
-            # ending ~2010) is not miscounted as dissolution or formation.
+            # formation / dissolution: ONE layer universe for positives,
+            # negatives and baseline scores (GPT audit P2-3).
+            #   common (default): layers observed at both split and target;
+            #     a coverage gap (e.g. Kinne DCA ending ~2010) is neither a
+            #     dissolution nor a formation.
+            #   first_ever: union of all layers; a formation is a dyad tied
+            #     at target that was never tied in any layer up to split, and
+            #     negatives are never-tied dyads untied at target.
             common = [ln for ln in ds.layer_names
                       if snap_t.layer_mask.get(ln, False)
                       and ds.snapshots[ty].layer_mask.get(ln, False)]
             target_c = merged_on_layers(ds.snapshots[ty], common)
             split_c = merged_on_layers(snap_t, common)
-            t_d = unique_dyads(target_c); s_set = set(map(tuple, unique_dyads(split_c).T.tolist()))
-            new = [d for d in map(tuple, t_d.T.tolist()) if d not in s_set]
+            scores_c = baseline_scores(ds, split, n, rand, layers=common)
+            t_d = unique_dyads(target_c)
+            if args.formation_definition == "common":
+                prior = split_c
+                t_form = t_d
+                excl = torch.cat([target_c, split_c], dim=1)
+                form_scores = scores_c
+            else:
+                prior = ever_before
+                t_form = unique_dyads(target)
+                excl = torch.cat([target, ever_before], dim=1)
+                form_scores = scores
+            prior_set = set(map(tuple, unique_dyads(prior).T.tolist())) if prior.numel() else set()
+            new = [d for d in map(tuple, t_form.T.tolist()) if d not in prior_set]
             if new:
                 new_ei = torch.tensor(new, dtype=torch.long).T
-                both = torch.cat([target, split_edges], dim=1) if split_edges.numel() else target
-                # negatives exclude ties at either year in ANY layer
                 pr = sample_auc_pairs(new_ei, n, n_neg=args.n_neg, node_mask=mm,
-                                      exclude_edge_index=both)
+                                      exclude_edge_index=excl)
                 if pr is not None:
                     pair_sets["formation"] = pr
-            # dissolution (all member dyads tied at split; no sampling)
+            # dissolution (all member dyads tied at split in common layers)
             sd = unique_dyads(split_c)
             if sd.numel() > 0:
                 ok = (mm[sd[0]] & mm[sd[1]])
@@ -201,10 +231,14 @@ def main() -> None:
                 if lab.any() and (~lab).any():
                     pos, neg = sd[:, torch.from_numpy(lab)], sd[:, torch.from_numpy(~lab)]
                     pair_sets["dissolution"] = (pos[0], pos[1], neg[0], neg[1])
+            gnn_S = (f @ f.T).numpy()
+            ev_scores = {"overall": all_scores,
+                         "formation": dict(form_scores, gnn=gnn_S),
+                         "dissolution": dict(scores_c, gnn=gnn_S)}
 
             for ev, (ps, pt, ns, nt) in pair_sets.items():
                 ps, pt, ns, nt = (x.numpy() for x in (ps, pt, ns, nt))
-                pair_scores = {k: (S[ps, pt], S[ns, nt]) for k, S in all_scores.items()}
+                pair_scores = {k: (S[ps, pt], S[ns, nt]) for k, S in ev_scores[ev].items()}
                 for k, (sp, sn) in pair_scores.items():
                     rows.append({"split_year": split, "horizon": h, "target_year": ty,
                                  "evaluation": ev, "scorer": k,
@@ -227,7 +261,10 @@ def main() -> None:
                     bs.append(auc_from_pair_scores(gp[ip], gn[ineg])
                               - auc_from_pair_scores(bp[ip], bn[ineg]))
                 comps.append({"split_year": split, "horizon": h, "evaluation": ev,
-                              "layers_used": ",".join(common) if ev != "overall" else "all",
+                              "layers_used": ("all" if ev == "overall" or
+                                              (ev == "formation" and args.formation_definition == "first_ever")
+                                              else ",".join(common)),
+                              "formation_definition": args.formation_definition,
                               "primary_baseline": base, "gnn_minus_primary": diff,
                               "ci_lo": float(np.percentile(bs, 2.5)),
                               "ci_hi": float(np.percentile(bs, 97.5)),

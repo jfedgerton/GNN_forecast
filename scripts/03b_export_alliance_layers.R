@@ -27,6 +27,11 @@ suppressPackageStartupMessages({
 if (!requireNamespace("peacesciencer", quietly = TRUE)) {
   stop("Install peacesciencer first: remotes::install_github('svmiller/peacesciencer')")
 }
+# Attach (not just load) peacesciencer: in v1.2.0 create_dyadyears() finds
+# the lazy dataset `false_cow_dyads` through the search path, so a fresh
+# Rscript process fails with "object 'false_cow_dyads' not found" unless the
+# package is attached (reproduced in the GPT audit, 2026-11-28).
+suppressPackageStartupMessages(library(peacesciencer))
 
 start_year <- 1900
 end_year <- as.integer(format(Sys.Date(), "%Y"))

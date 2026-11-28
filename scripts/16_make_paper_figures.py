@@ -14,7 +14,7 @@ Figures generated (each saved with high DPI for paper inclusion):
   fig_planted_feature_recovery.png   Per-hop displacement, planted vs. null
   fig_planted_edge_recovery.png      Wedge-rank distribution, planted vs. null
   fig_regime_shock_cascade.png       Per-focal hop-decay bars (8 scenarios)
-  fig_top_wedge_edges.png            Top-K |wedge| edges per focal-pair
+  fig_top_wedge_edges_<op>_<family>.png  Top |wedge| ties per focal pair, within family
   fig_layer_wedge_heatmap.png        Mean wedge by (layer, operation) per focal-pair
   fig_focal_scatter_USA_CHN.png      USA-vs-CHN delta scatter (all perturbations)
   fig_joint_interaction.png          Joint vs. additive bar (interaction term)
@@ -199,38 +199,54 @@ def fig_regime_shock_cascade(outputs_dir: Path, figures_dir: Path) -> None:
     _save(fig, figures_dir / "fig_regime_shock_cascade.png")
 
 
-def fig_top_wedge_edges(outputs_dir: Path, figures_dir: Path) -> None:
-    """Top-K |wedge| edges per focal pair."""
+def fig_top_wedge_edges(outputs_dir: Path, figures_dir: Path, top_n: int = 10):
+    """Top-|wedge| ties per focal pair, ranked WITHIN each saved family
+    (operation x whether the pair includes the toggled focal). Script 12
+    saves families separately; ranking across them would mix estimands
+    (GPT audit P2-4). One figure per family, one panel per focal pair."""
     path = outputs_dir / "multi_focal_edge" / "top_k_wedges.csv"
     if not path.exists():
         print(f"  skip top_wedge_edges: {path} not found")
         return False
     df = pd.read_csv(path)
-    df = df[df["focal_a_ccode"] < df["focal_b_ccode"]]
-    pairs = df.groupby(["focal_a_ccode", "focal_b_ccode"]).size().reset_index(name="n")
-    n_pairs = min(4, len(pairs))
-    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
-    for ax, (_, p) in zip(axes.flatten(), pairs.head(n_pairs).iterrows()):
-        sub = df[(df["focal_a_ccode"] == p["focal_a_ccode"])
-                 & (df["focal_b_ccode"] == p["focal_b_ccode"])]
-        sub = sub.head(15).copy()  # top-15 only
-        # Dyad-mode sweeps (2026-11-27) carry the toggled focal; label the
-        # tie as focal-partner so the bar names the actual edge changed.
-        if "toggle_focal_ccode" in sub.columns and (sub["toggle_focal_ccode"] >= 0).any():
-            tie = sub["toggle_focal_ccode"].map(_name) + "-" + sub["partner_ccode"].map(_name)
-        else:
-            tie = sub["partner_ccode"].map(_name)
-        sub["label"] = tie + "/" + sub["layer_name"] + "/" + sub["operation"]
-        sub = sub.iloc[::-1]  # so top is at top
-        ax.barh(sub["label"], sub["wedge"],
-                color=["C0" if w >= 0 else "C3" for w in sub["wedge"]])
-        ax.axvline(0, color="black", lw=0.5)
-        ax.set_xlabel("Wedge (change in A minus change in B)")
-        ax.set_title(f"{_name(p['focal_a_ccode'])} vs {_name(p['focal_b_ccode'])}",
-                     fontsize=10)
-        ax.tick_params(axis="y", labelsize=7)
-    fig.suptitle("Top-15 absolute wedge edges per focal pair (centroid metric)")
-    _save(fig, figures_dir / "fig_top_wedge_edges.png")
+    df = df[df["focal_a_ccode"] < df["focal_b_ccode"]].copy()
+    if "wedge_involves_endpoint" not in df.columns:
+        df["wedge_involves_endpoint"] = -1
+    pairs = (df[["focal_a_ccode", "focal_b_ccode"]].drop_duplicates()
+             .sort_values(["focal_a_ccode", "focal_b_ccode"]).values.tolist())
+    fam_label = {1: "pair includes toggled focal", 0: "pair excludes toggled focal",
+                 -1: "all wedges"}
+    made = False
+    for (op, ep), fam in df.groupby(["operation", "wedge_involves_endpoint"]):
+        ncol = 3
+        nrow = int(np.ceil(len(pairs) / ncol))
+        fig, axes = plt.subplots(nrow, ncol, figsize=(5.5 * ncol, 3.8 * nrow), squeeze=False)
+        for ax, (fa, fb) in zip(axes.flatten(), pairs):
+            sub = fam[(fam["focal_a_ccode"] == fa) & (fam["focal_b_ccode"] == fb)].copy()
+            if sub.empty:
+                ax.set_axis_off(); ax.set_title(f"{_name(fa)} vs {_name(fb)} (none)", fontsize=10)
+                continue
+            sub = sub.assign(_a=sub["wedge"].abs()).sort_values("_a", ascending=False).head(top_n)
+            if "toggle_focal_ccode" in sub.columns and (sub["toggle_focal_ccode"] >= 0).any():
+                tie = sub["toggle_focal_ccode"].map(_name) + "-" + sub["partner_ccode"].map(_name)
+            else:
+                tie = sub["partner_ccode"].map(_name)
+            sub["label"] = tie + " / " + sub["layer_name"]
+            sub = sub.iloc[::-1]
+            ax.barh(sub["label"], sub["wedge"],
+                    color=["C0" if w >= 0 else "C3" for w in sub["wedge"]])
+            ax.axvline(0, color="black", lw=0.5)
+            ax.set_title(f"{_name(fa)} vs {_name(fb)}", fontsize=10)
+            ax.set_xlabel("Wedge (change in A minus change in B)")
+            ax.tick_params(axis="y", labelsize=7)
+        for ax in axes.flatten()[len(pairs):]:
+            ax.set_axis_off()
+        fig.suptitle(f"Top {top_n} |wedge| ties per focal pair: {op}, "
+                     f"{fam_label.get(int(ep), ep)} (ranked within this family)")
+        tag = {1: "endpoint", 0: "bystander", -1: "all"}.get(int(ep), str(ep))
+        _save(fig, figures_dir / f"fig_top_wedge_edges_{op}_{tag}.png")
+        made = True
+    return made
 
 
 def fig_layer_wedge_heatmap(outputs_dir: Path, figures_dir: Path):

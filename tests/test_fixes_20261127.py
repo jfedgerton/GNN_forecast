@@ -369,3 +369,131 @@ def test_edge_forecast_noop_outside_window_raises():
     res = run_edge_scenario_forecast(enc, gru, ds, rep.feat_set, cfg_add,
                                      forecast_until_year=ds.years[-1] + 2, seq_len=5)
     assert res.n_window_years_changed == 5 and res.window_len == 5
+
+
+# ---------- GPT audit (2026-11-28) ----------
+
+def test_observed_all_zero_layer_year_is_available_but_absent_year_is_not(tmp_path):
+    from gnn_forecast.diagnostic_v3 import filter_layer_to_cow
+    # defensive: ties in 2000 and 2001; offensive: tie in 2000, ALL-ZERO rows
+    # in 2001 (observed empty graph), no rows at all in 2002 (coverage gap)
+    _write(tmp_path, "layer_defensive_alliances.csv",
+           [(2000, 2, 20, 1), (2001, 2, 20, 1), (2002, 2, 20, 1)])
+    _write(tmp_path, "layer_offensive_alliances.csv",
+           [(2000, 2, 20, 1), (2001, 2, 20, 0), (2001, 2, 200, 0)])
+    layers = discover_sparse_layers(tmp_path, requested=["defensive_alliances",
+                                                         "offensive_alliances"])
+    cow = {(c, y) for c in (2, 20, 200) for y in (2000, 2001, 2002)}
+    layers = {k: filter_layer_to_cow(v, cow) for k, v in layers.items()}
+    ds = build_sparse_dataset(layers, year_range=(2000, 2002), cow_set=cow)
+    m = {y: ds.snapshots[y].layer_mask["offensive_alliances"] for y in ds.years}
+    assert m == {2000: True, 2001: True, 2002: False}
+    assert ds.snapshots[2001].edge_indices["offensive_alliances"].numel() == 0
+    # the encoder runs with an available-but-empty layer
+    from gnn_forecast.heterogeneous_model import HeterogeneousEncoder, HeterogeneousEncoderConfig
+    cfg = HeterogeneousEncoderConfig(relation_names=list(ds.layer_names), raw_feat_dim=3,
+                                     identity_dim=4, hidden_dim=8, emb_dim=4)
+    enc = HeterogeneousEncoder(ds.num_nodes, cfg)
+    s = ds.snapshots[2001]
+    z = enc(torch.zeros(ds.num_nodes, 3), s.edge_indices, s.edge_weights, s.layer_mask)
+    assert torch.isfinite(z).all()
+
+
+def _run_08b_fixture(tmp_path, definition):
+    """Fixture (GPT audit P2-3): dyad 2-20 is tied ONLY in DCA at the split
+    (1990) and in FTA at the target (1995); DCA is absent at the target.
+    A control dyad 2-200 is also DCA-only at the split and untied later."""
+    import subprocess, sys
+    d = tmp_path / "data"; d.mkdir()
+    members = [2, 20, 200, 300, 400, 500, 600, 700]
+    cow = pd.DataFrame([(c, y) for c in members for y in range(1986, 1996)],
+                       columns=["ccode", "year"])
+    cow.to_csv(d / "cow.csv", index=False)
+    fta = [(y, 300, 400, 1) for y in range(1986, 1996)] + [(y, 500, 600, 1) for y in range(1986, 1996)]
+    fta += [(1995, 2, 20, 1), (1995, 300, 700, 1)]
+    dca = [(y, 2, 20, 1) for y in range(1986, 1991)] + [(y, 2, 200, 1) for y in range(1986, 1991)]
+    _write(d, "layer_fta_undirected.csv", fta)
+    _write(d, "layer_dca_undirected.csv", dca)
+    for name in ("layer_defensive_alliances.csv", "layer_offensive_alliances.csv",
+                 "layer_pta_services_undirected.csv", "layer_cu_undirected.csv"):
+        _write(d, name, [(y, 500, 600, 1) for y in range(1986, 1996)])
+    fdir = tmp_path / "fc"; fdir.mkdir()
+    from gnn_forecast.diagnostic_v3 import discover_sparse_layers as _d
+    ds = build_sparse_dataset(_d(d), year_range=(1986, 1995))
+    torch.manual_seed(SEED)
+    torch.save({"forecast": torch.randn(ds.num_nodes, 4), "split_year": 1990, "horizon": 5,
+                "num_nodes": ds.num_nodes}, fdir / "forecast_s1990_h5.pt")
+    out = tmp_path / "out"
+    script = Path(__file__).resolve().parents[1] / "scripts" / "08b_walk_forward_baselines.py"
+    env = dict(__import__("os").environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    r = subprocess.run([sys.executable, str(script), "--data-dir", str(d),
+                        "--cow-membership", str(d / "cow.csv"), "--start-year", "1986",
+                        "--end-year", "1995", "--split-years", "1990", "--horizons", "5",
+                        "--forecasts-dir", str(fdir), "--out-dir", str(out), "--n-neg", "20",
+                        "--formation-definition", definition],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr[-2000:]
+    return pd.read_csv(out / "walk_forward_eval_by_pair_set.csv")
+
+
+def test_08b_common_formation_uses_one_layer_universe(tmp_path):
+    ev = _run_08b_fixture(tmp_path, "common")
+    form = ev[(ev["evaluation"] == "formation") & (ev["scorer"] == "persistence")]
+    # positives and negatives are all untied in the common layer (FTA) at
+    # the split, so common-layer persistence must be exactly chance
+    assert len(form) == 1 and form["auc"].iloc[0] == pytest.approx(0.5)
+
+
+def test_08b_first_ever_formation_excludes_previously_tied_pairs(tmp_path):
+    ev = _run_08b_fixture(tmp_path, "first_ever")
+    form = ev[(ev["evaluation"] == "formation") & (ev["scorer"] == "persistence")]
+    # 2-20 was tied (in DCA) before the split, so it is NOT a first-ever
+    # formation; only 300-700 is, and persistence is again exactly chance
+    assert len(form) == 1 and int(form["n_pos"].iloc[0]) == 1
+    assert form["auc"].iloc[0] == pytest.approx(0.5)
+
+
+def test_top_wedge_figure_ranks_within_each_family(tmp_path, monkeypatch):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.axes
+    m = _load_script("16_make_paper_figures.py")
+    rows = []
+    for (a, b) in [(2, 365), (2, 710), (2, 750), (365, 710), (365, 750), (710, 750)]:
+        for op, ep, scale in [("add", 0, 0.01), ("add", 1, 1.0), ("remove", 0, 10.0), ("remove", 1, 100.0)]:
+            for j in range(30):
+                rows.append({"focal_a_ccode": a, "focal_b_ccode": b, "operation": op,
+                             "wedge_involves_endpoint": ep, "toggle_focal_ccode": a,
+                             "partner_ccode": 1000 + j, "layer_name": "fta",
+                             "wedge": scale * (30 - j) / 30})
+    od = tmp_path / "outputs" / "multi_focal_edge"; od.mkdir(parents=True)
+    pd.DataFrame(rows).to_csv(od / "top_k_wedges.csv", index=False)
+    seen = []
+    orig = matplotlib.axes.Axes.barh
+    def spy(self, y, w, *a, **k):
+        seen.append(float(np.max(np.abs(w))))
+        return orig(self, y, w, *a, **k)
+    monkeypatch.setattr(matplotlib.axes.Axes, "barh", spy)
+    figs = tmp_path / "figs"
+    assert m.fig_top_wedge_edges(tmp_path / "outputs", figs) is True
+    files = sorted(p.name for p in figs.glob("fig_top_wedge_edges_*.png"))
+    assert files == ["fig_top_wedge_edges_add_bystander.png", "fig_top_wedge_edges_add_endpoint.png",
+                     "fig_top_wedge_edges_remove_bystander.png", "fig_top_wedge_edges_remove_endpoint.png"]
+    assert len(seen) == 24                       # 4 families x all 6 focal pairs
+    assert max(seen) == pytest.approx(100.0)     # large remove effects are drawn
+
+
+def test_block_ci_refuses_short_series_and_respects_calendar_gaps():
+    m = _load_script("17_validate_embeddedness.py")
+    short = pd.Series([0.3, -0.2, 0.25, 0.4, -0.1, 0.25, 0.3, 0.2, -0.3, 0.25],
+                      index=range(2000, 2010))
+    lo, hi = m.year_block_ci(short)
+    assert np.isnan(lo) and np.isnan(hi)         # one possible block -> no CI
+    rng = np.random.default_rng(SEED)
+    long = pd.Series(rng.normal(0.3, 0.1, 40), index=range(1970, 2010))
+    lo, hi = m.year_block_ci(long)
+    assert np.isfinite(lo) and hi > lo
+    # a 30-year gap counts toward the calendar span (not squeezed out)
+    gappy = pd.Series([0.3] * 5 + [0.3] * 5, index=list(range(1950, 1955)) + list(range(1985, 1990)))
+    lo, hi = m.year_block_ci(gappy)
+    assert np.isfinite(lo)                        # span 40 years >= 3 blocks of 10

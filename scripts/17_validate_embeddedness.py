@@ -123,24 +123,38 @@ def partial_spearman(df: pd.DataFrame, x: str, y: str, controls: list) -> float:
 BLOCK_LEN = 10   # years per block for the moving-block bootstrap
 
 
+MIN_BLOCKS = 3   # need at least this many non-overlapping blocks for a CI
+
+
 def year_block_ci(by_year_vals: pd.Series, stat=np.nanmedian, seed: int = SEED,
                   block_len: int = BLOCK_LEN):
-    """Moving-block bootstrap over consecutive years (values sorted by
-    year index). Adjacent-year graphs are near duplicates, so iid year
-    resampling would give CIs that are far too narrow."""
-    v = by_year_vals.sort_index().dropna().to_numpy()
-    n = len(v)
-    if n < 3:
+    """Moving-block bootstrap over CALENDAR years.
+
+    The series is reindexed to every calendar year between its first and
+    last year, so a missing year stays a gap (NaN) inside a block instead
+    of making years on either side of it adjacent. Returns (nan, nan) when
+    the span holds fewer than MIN_BLOCKS non-overlapping blocks: with one
+    possible block every resample is the original series and the CI has
+    zero width (GPT audit P2-5)."""
+    v = by_year_vals.dropna()
+    if v.empty:
         return float("nan"), float("nan")
-    L = min(block_len, n)
-    starts = np.arange(n - L + 1)
-    k = int(np.ceil(n / L))
+    idx = v.index.astype(int)
+    full = by_year_vals.reindex(range(int(idx.min()), int(idx.max()) + 1)).to_numpy(dtype=float)
+    n = len(full)
+    if n < MIN_BLOCKS * block_len or np.isfinite(full).sum() < 3:
+        return float("nan"), float("nan")
+    starts = np.arange(n - block_len + 1)
+    k = int(np.ceil(n / block_len))
     rng = np.random.default_rng(seed)
     bs = []
-    for _ in range(N_BOOT):
-        idx = np.concatenate([np.arange(st, st + L) for st in rng.choice(starts, k)])[:n]
-        bs.append(stat(v[idx]))
-    return float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)   # all-gap resamples -> NaN
+        for _ in range(N_BOOT):
+            sel = np.concatenate([np.arange(st, st + block_len) for st in rng.choice(starts, k)])[:n]
+            bs.append(stat(full[sel]))
+    return float(np.nanpercentile(bs, 2.5)), float(np.nanpercentile(bs, 97.5))
 
 
 def main() -> None:
@@ -373,9 +387,11 @@ def main() -> None:
         v = prim.set_index("year")[col] if col in prim else pd.Series(dtype=float)
         med = float(v.median()) if v.notna().any() else float("nan")
         clo, chi = year_block_ci(v)
+        enough = np.isfinite(clo) and np.isfinite(chi)
         verdict.append({"criterion": cname, "estimate": med, "ci_lo": clo, "ci_hi": chi,
-                        "rule": "median > 0.20 and CI excludes 0",
-                        "pass": bool(med > 0.20 and (clo > 0 or chi < 0))})
+                        "rule": ("median > 0.20 and CI excludes 0" if enough else
+                                 f"INSUFFICIENT: fewer than {MIN_BLOCKS} blocks of {BLOCK_LEN} years"),
+                        "pass": bool(enough and med > 0.20 and (clo > 0 or chi < 0))})
     verdict = pd.DataFrame(verdict)
     overall = bool(verdict["pass"].all())
     verdict = pd.concat([verdict, pd.DataFrame([{

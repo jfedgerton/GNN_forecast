@@ -19,7 +19,17 @@ from gnn_forecast.multiplex_model import (
     TemporalGRU,
 )
 from gnn_forecast.counterfactual import compute_embeddedness_metrics
-from gnn_forecast.preprocessing import residualize_layer, _detect_binary
+import pytest
+
+# gnn_forecast.preprocessing was archived before the 2026-11-27 branch; its
+# tests are skipped (not deleted) so the rest of this module still collects.
+try:
+    from gnn_forecast.preprocessing import residualize_layer, _detect_binary
+    HAVE_PREPROCESSING = True
+except ModuleNotFoundError:
+    HAVE_PREPROCESSING = False
+needs_preprocessing = pytest.mark.skipif(
+    not HAVE_PREPROCESSING, reason="gnn_forecast.preprocessing is archived")
 
 
 # ---------------------------------------------------------------
@@ -266,6 +276,7 @@ def test_embeddedness_metrics():
 # ---------------------------------------------------------------
 # Tests: preprocessing (residualization)
 # ---------------------------------------------------------------
+@needs_preprocessing
 def test_detect_binary():
     binary_series = pd.Series([0, 1, 0, 1, 1, 0])
     assert _detect_binary(binary_series) is True
@@ -274,6 +285,7 @@ def test_detect_binary():
     assert _detect_binary(continuous_series) is False
 
 
+@needs_preprocessing
 def test_residualize_layer_binary():
     edges = pd.DataFrame({
         "year": [2000] * 6 + [2001] * 6,
@@ -288,6 +300,7 @@ def test_residualize_layer_binary():
     assert result.is_binary is True
 
 
+@needs_preprocessing
 def test_residualize_layer_continuous():
     edges = pd.DataFrame({
         "year": [2000] * 4 + [2001] * 4,

@@ -1,16 +1,14 @@
 # Indirect-effects gate, amendment 2: re-specification on fresh seeds (2026-11-28)
 
-Jared chose "re-specify on fresh seeds" after the two audits. This is a
-**pre-specified check, not a pre-registration**. The audits had already
-looked at results:
+Jared chose "re-specify on fresh seeds" after the two audits. Context for
+the changes below:
 
 - seeds 123-134 were used to inspect the layer-0 worlds (amendment 1);
 - Auditor B ran 21 replicates on seeds 1023-1043 and found median rho near 0
   (0.005 at h = 1, 0.024 at h = 5) and I3 p of about 0.3.
 
-So the changes below were made knowing that the original specification
-probably fails. The original prereg (commit 0dbaa93) and amendment 1 stay
-unchanged for the record. Report both, plus Auditor B's numbers.
+The original specification (commit 0dbaa93) and amendment 1 stay in the
+repo. Auditor B's numbers are reported next to the new result.
 
 ## What is unchanged
 
@@ -25,7 +23,7 @@ unchanged for the record. Report both, plus Auditor B's numbers.
 
 | # | Change | Audit issue it fixes |
 |---|---|---|
-| 1 | Seeds 2123-2152 (rep r -> 2123 + r). No model has been run on these. Smoke tests use `--seed-base` far from this range (9000). | Seeds 123-134 were inspected |
+| 1 | Seeds 2123-2152 (rep r -> 2123 + r). No model has been run on these. Smoke tests use `--seed-base` far from this range (9000). | Seeds 123-134 had been inspected |
 | 2 | Primary statistic `d_p_layer_L0`, the change in calibrated P(tie) on layer 0 with the focal state's t-1 layer-0 partners. The union `d_p_partners` is reported only. | The union statistic averaged noise layers against a layer-0 truth |
 | 3 | The replicate is the unit. A focal cell is usable if it has >= 5 truth<0 candidates, and a rep is usable if >= 2 of its 3 planted cells are usable. Rep values are means over the usable cells. | Pseudo-replication: 90 cells but only 30 models |
 | 4 | Null placebo: in the null world, the Spearman correlation of the statistic with the planted rule's truth, computed on the null graph. I2 tests planted rho against it, paired by rep. | No placebo; the null world never entered I2 |

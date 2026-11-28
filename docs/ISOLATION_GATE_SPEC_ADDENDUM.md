@@ -1,6 +1,6 @@
-# Addendum to the isolation-gate pre-registration (2026-11-28)
+# Addendum to the isolation-gate specification (2026-11-28)
 
-The pre-registration (docs/ISOLATION_GATE_PREREG.md, commit ca3a292) is
+The specification (docs/ISOLATION_GATE_SPEC.md, commit ca3a292) is
 unchanged. This addendum records provenance facts raised in the audits so
 the record is complete. Nothing here changes a gate, threshold, world or
 seed.
@@ -14,13 +14,13 @@ seed.
    edits (delta_cd_z0, decomposition columns) add output columns only and
    do not change delta_cd_z, which the gate uses.
 
-2. **First run.** The first and pre-registered run is the local 30-rep run
+2. **First run.** The first run of record is the local 30-rep run
    (seeds 123-152) started 2026-11-28 ~02:13 UTC. A code smoke test before
-   it used rep 900 (seed 1023), outside the pre-registered seeds, with 5
+   it used rep 900 (seed 1023), outside the gate seeds, with 5
    epochs. The Roar run of script 20 (hpc/v4/11_isolation_gate.sh) is a
    replication on the same seeds, not a new test.
 
-3. **Diagnostics added after pre-registration** (reported, never gated):
+3. **Diagnostics added after the specification** (reported, never gated):
    median A-core vs A-periphery addition effects (GateRow fields
    median_a_core_add_z, median_a_peri_add_z, n_a_core_adds, n_a_peri_adds),
    n reported for the Mann-Whitney tests, and a check that the rep files

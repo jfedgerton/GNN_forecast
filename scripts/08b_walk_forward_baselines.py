@@ -17,7 +17,7 @@ COW members at split and at target year):
 
 Baselines (from data at or before split_year):
   persistence, layer_count, recency_5y, degree_product, common_nbrs, random.
-Pre-specified primary baseline per evaluation (fixed before seeing results):
+Primary baseline per evaluation (fixed before seeing results):
   overall = persistence, formation = common_nbrs, dissolution = layer_count.
 For each, GNN minus primary baseline with a paired bootstrap 95% CI
 (1000 resamples of positives and negatives, seed 123). Caveat: dyads

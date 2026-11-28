@@ -26,7 +26,7 @@ major_recall_at_k (NaN if no majors); AUC for major-power status.
 Pooled major-power AUC uses within-year percentile ranks, with a
 state-cluster bootstrap CI (1000 resamples, seed 123).
 
-Pre-registered rule for neg_centroid (written to validation_verdict.csv):
+Validation rule for neg_centroid (written to validation_verdict.csv):
   C1  pooled major-power AUC > 0.70 and its 95% CI lower bound > 0.50
       (CI: state-cluster bootstrap; majors are the same few states yearly)
   C2  median partial rho with eigenvector > 0.20, CI excludes 0
@@ -377,7 +377,7 @@ def main() -> None:
     print("\nMedian across years (rows = metric, cols = embeddedness score):")
     print(out.round(3).to_string())
 
-    # Pre-registered verdict for the primary score.
+    # Validation verdict for the primary score.
     prim = by_year[by_year["score"] == "neg_centroid"]
     auc, lo, hi, auc_adj = pooled["neg_centroid"]
     verdict = [{"criterion": "C1_pooled_major_auc", "estimate": auc, "ci_lo": lo, "ci_hi": hi,
@@ -404,7 +404,7 @@ def main() -> None:
          "pass": np.nan}])], ignore_index=True)
     verdict["partial_controls"] = ",".join(controls)
     verdict.to_csv(out_dir / "validation_verdict.csv", index=False)
-    print("\nPre-registered verdict (neg_centroid):")
+    print("\nValidation verdict (neg_centroid):")
     print(verdict.round(3).to_string(index=False))
 
 

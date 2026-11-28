@@ -1,12 +1,12 @@
-# Amendment to the indirect-effects gate pre-registration (2026-11-28)
+# Amendment to the indirect-effects gate specification (2026-11-28)
 
-Made BEFORE any run on the pre-registered seeds (123-152). The original
-(docs/INDIRECT_GATE_PREREG.md, commit 0dbaa93) is kept unchanged for the
+Made BEFORE any run on the gate seeds (123-152). The original
+(docs/INDIRECT_GATE_SPEC.md, commit 0dbaa93) is kept unchanged for the
 record.
 
 ## Why
 
-A code smoke test (seed 1023 = rep 900, outside the pre-registered seeds,
+A code smoke test (seed 1023 = rep 900, outside the gate seeds,
 5 epochs) showed the planted world is degenerate: the closure dynamics as
 written collapse layer 0 from about 104 ties to about 12 by 2016, so the
 median-degree focal nodes have 0-1 partners and no candidate has a nonzero

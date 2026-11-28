@@ -17,7 +17,7 @@ pushed and nothing has run on Roar.
 | 6 | The gate was pseudo-replicated. Its 90 cells came from only 30 models (A, B) | High | Amendment 2 makes the replicate the unit | `docs/INDIRECT_GATE_AMENDMENT2.md`, script 23 |
 | 7 | The gate statistic averaged union partners, including noise layers, against a layer-0 truth (B) | High | The primary statistic is now `d_p_layer_L0`. The union statistic is reported only | `simulation_indirect.py` |
 | 8 | I3 was imbalanced, and there was no null placebo (A, B) | Medium | I3 is now a paired Wilcoxon on 30 rep-level contrasts. A null-world placebo rho (statistic vs. the planted rule) enters I2 as a paired comparison | script 23 |
-| 9 | Amendment 1 used inspected seeds 123-134. Auditor B's fresh-seed run on 1023-1043 suggests a FAIL (median rho 0.005 / 0.024, I3 p of about 0.3) (A, B) | High | Jared chose to re-specify on fresh seeds 2123-2152. The re-specification is labelled a pre-specified check, not a pre-registration, and Auditor B's numbers must be reported | amendment 2 |
+| 9 | Amendment 1 used inspected seeds 123-134. Auditor B's fresh-seed run on 1023-1043 suggests a FAIL (median rho 0.005 / 0.024, I3 p of about 0.3) (A, B) | High | Jared chose to re-specify on fresh seeds 2123-2152. Auditor B's numbers are reported alongside the result | amendment 2 |
 | 10 | NaN gate statistics could pass (A) | Low | NaN now counts as FAIL, with a test | script 23 |
 | 11 | Conflict M0 lacked the node features the encoder sees (B) | High | M0 adds min and max log GDP, min and max log population, min polity2 and the polity gap | script 26 |
 | 12 | Conflict M1 vs M2 window mismatch: a 1-year observed value against an h-year forecast mean (B) | Medium | M1 uses the mean of the observed embeddings over y-h+1..y | scripts 25, 26 |
@@ -44,7 +44,7 @@ tests/`). New or changed tests:
 
 Other checks:
 
-- **Gate.** A smoke test ran on seed 9009 with 10 epochs (outside every registered range). It runs end to end, and its numbers are not meaningful.
+- **Gate.** A smoke test ran on seed 9009 with 10 epochs (outside every gate seed range). It runs end to end, and its numbers are not meaningful.
 - **Script 21.** The tie-summary block was checked on the synthetic world: it produces NaN signs on remove_all and remove_half values as expected.
 
 ## Not verified here

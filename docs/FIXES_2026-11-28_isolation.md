@@ -5,8 +5,8 @@ that most isolate (or integrate) the USA, Russia, China and India; horizons
 5 and 10; windows i = 0, 2, 4; two blind audits; pilot before the full run.
 
 ## Decisions applied (Jared, 2026-11-28, all recommended options)
-- (a) Script-09 G2 FAIL stays on record; new pre-registered gate
-  (docs/ISOLATION_GATE_PREREG.md, committed before its first run).
+- (a) Script-09 G2 FAIL stays on record; new gate as first specified
+  (docs/ISOLATION_GATE_SPEC.md, committed before its first run).
 - (b) Node index = all COW members in the year range, including never-tied
   states (`build_sparse_dataset(include_all_members=True)`; script 17
   `--legacy-graph` keeps the old ever-tied universe for May encoders).
@@ -21,7 +21,7 @@ that most isolate (or integrate) the USA, Russia, China and India; horizons
 | src/gnn_forecast/simulation_isolation.py | planted/null worlds for the gate |
 | scripts/18_run_isolation_ranking.py | sweep for one encoder (member) |
 | scripts/19_aggregate_isolation_ranking.py | ensemble summary, FDR, ranks, figures |
-| scripts/20_run_isolation_gate.py | pre-registered gate |
+| scripts/20_run_isolation_gate.py | gate as first specified |
 | scripts/21_pilot_isolation_sanity.py | pilot (unique-node artifact checks) |
 | hpc/v4/11, 12, 12b, 13, submit_pilot.sh, submit_stage3.sh | Roar jobs |
 | tests/test_isolation_ranking.py | 12 tests |
@@ -41,7 +41,7 @@ that most isolate (or integrate) the USA, Russia, China and India; horizons
 ## Audit round (two blind Fable audits, 2026-11-28)
 Both audits: no blockers; sweep arithmetic independently recomputed (max error
 7e-8); aggregation, candidate determinism, SLURM file names and the gate code
-vs the pre-registration all check out. Fixed:
+vs the specification all check out. Fixed:
 
 | Finding | Fix |
 |---|---|
@@ -59,7 +59,7 @@ vs the pre-registration all check out. Fixed:
 | top-k share saturates in small families | n_family column |
 | encoder index check only by node count | ccode_to_idx compared in 18 and 21 |
 | gate: n dropped silently, stale rep files | n reported; exact file-set check |
-| pre-registration provenance | docs/ISOLATION_GATE_PREREG_ADDENDUM.md |
+| specification provenance | docs/ISOLATION_GATE_SPEC_ADDENDUM.md |
 
 Not changed (documented): years-mode SD mixes encoder seed and year
 resampling and the GRU uses the full data; H2 can pass by base rate; the gate

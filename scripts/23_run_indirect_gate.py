@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Indirect-effects gate, amendment 2 (docs/INDIRECT_GATE_AMENDMENT2.md):
 fresh seeds 2123-2152, replicate-level tests, layer-0 statistic, null
-placebo. Original rules: docs/INDIRECT_GATE_PREREG.md and its amendment.
+placebo. Original rules: docs/INDIRECT_GATE_SPEC.md and its amendment.
 
 Outputs (--out-dir): rep_{rep:03d}.csv per replicate, indirect_gate_per_rep.csv,
 indirect_gate_verdict.csv (D0, I1, I2, I3 at h = 1 and 5, window i = 0, plus
@@ -90,7 +90,7 @@ def verdict(per: pd.DataFrame):
                          passed=bool(p3 < 0.01) if not np.isnan(p3) else False))
         diag += [dict(horizon=h, quantity="median null placebo rho (rep level)",
                       value=f"{r.rho_placebo_null.median():.3f}"),
-                 dict(horizon=h, quantity="union statistic (original registration): median rep rho / xheur",
+                 dict(horizon=h, quantity="union statistic (original specification): median rep rho / xheur",
                       value=f"{ru.rho_union.median():.3f} / {ru.rho_union_xheur.median():.3f}"),
                  dict(horizon=h, quantity="union closure contrast planted / null (median)",
                       value=f"{r.cc_union_planted.median():.4f} / {r.cc_union_null.median():.4f}"),

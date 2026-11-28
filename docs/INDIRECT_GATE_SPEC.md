@@ -1,8 +1,8 @@
-# Pre-registration: indirect-effects simulation gate (2026-11-28)
+# Specification: indirect-effects simulation check (2026-11-28)
 
 Written and committed BEFORE the gate code is run. Approved design: redesign
 part 2/3 (Jared, 2026-11-28). It replaces nothing: the isolation-gate FAIL
-(docs/ISOLATION_GATE_PREREG.md) stays on record. This gate tests the new
+(docs/ISOLATION_GATE_SPEC.md) stays on record. This gate tests the new
 primary outcome, p_partners (gnn_forecast.tie_outcomes), on BYSTANDER edits,
 i.e. ties that do not touch the focal state.
 

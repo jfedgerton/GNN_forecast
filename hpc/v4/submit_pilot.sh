@@ -1,5 +1,5 @@
 #!/bin/bash
-# Isolation pilot + pre-registered isolation gate, run alongside stage 1.
+# Isolation pilot + isolation simulation check, run alongside stage 1.
 # Usage:
 #   bash hpc/v4/submit_pilot.sh            # stage-1 encoder already on disk
 #   bash hpc/v4/submit_pilot.sh <jobid>    # wait for 02_diagnostic (afterok)

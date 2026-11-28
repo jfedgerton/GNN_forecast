@@ -1,6 +1,6 @@
-"""Simulation gate for the isolation ranking (pre-registered in
-docs/ISOLATION_GATE_PREREG.md; do not change the world or the gate rules
-here without recording a new pre-registration).
+"""Simulation gate for the isolation ranking (specified in
+docs/ISOLATION_GATE_SPEC.md; do not change the world or the gate rules
+here without recording a new specification).
 
 Planted world: core C (0-29), periphery P (30-39), focal A = 30, H = 0.
 The only cross-block tie in any layer/year is A-H in L0, so deleting it
@@ -119,7 +119,7 @@ class GateRow:
     best_add_z: float        # min delta_cd_z over all additions
     best_add_is_a_core: bool
     min_a_core_add_z: float  # min delta_cd_z over A-core additions
-    # Diagnostics added after the pre-registration (reported, never gated):
+    # Diagnostics added after the specification (reported, never gated):
     median_a_core_add_z: float = float("nan")
     median_a_peri_add_z: float = float("nan")
     n_a_core_adds: int = 0

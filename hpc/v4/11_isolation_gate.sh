@@ -9,7 +9,7 @@
 #SBATCH --time=12:00:00
 #SBATCH --output=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/logs/v4_11_iso_gate_%j.out
 #SBATCH --error=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/logs/v4_11_iso_gate_%j.err
-# Pre-registered isolation-ranking simulation gate (docs/ISOLATION_GATE_PREREG.md).
+# Isolation-ranking simulation check (docs/ISOLATION_GATE_SPEC.md).
 # Independent of the empirical data; writes only to outputs_v4/isolation_gate.
 set -euo pipefail
 cd /storage/group/LiberalArts/default/jfe4_collab/GNN_forecast

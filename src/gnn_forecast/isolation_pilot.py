@@ -401,8 +401,8 @@ def build_pilot_scenarios(dataset: MultiplexTemporalDataset, focal_ccodes: Seque
                             "edits": [(ln, f, x, "add")]})
         # 5. BYSTANDER edits (redesign part 2): ties that do not touch f, so
         #    they have no mechanical effect on f's own dyads. Effects on f are
-        #    the model's indirect structure; the pre-registered simulation
-        #    gate tests whether that structure is real.
+        #    the model's indirect structure; the indirect-effects
+        #    simulation check tests whether that structure is real.
         fid_all = {dataset.ccode_to_idx[c] for c in focal_ccodes if c in dataset.ccode_to_idx}
         partners = {x for ln in layers for p_ in own[ln] for x in p_ if x != f}
         # audit fix: closure is sampled like the other bystander pools (at

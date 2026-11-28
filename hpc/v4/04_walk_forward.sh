@@ -23,7 +23,7 @@ python scripts/08_run_walk_forward.py \
     --split-years 1985 1990 1995 2000 2005 --horizons 5 10 15 20 \
     --encoder-epochs 200 --gru-epochs 200 --save-forecasts \
     --node-features data/processed/node_features.csv --out-dir outputs_v4/walk_forward
-# GATE: GNN vs pre-specified baselines on identical pairs (overall,
+# GATE: GNN vs fixed baselines on identical pairs (overall,
 # formation, dissolution); asserts overall AUC matches 08
 python scripts/08b_walk_forward_baselines.py \
     --split-years 1985 1990 1995 2000 2005 --horizons 5 10 15 20 \

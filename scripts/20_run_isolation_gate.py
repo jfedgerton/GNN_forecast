@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pre-registered simulation gate for the isolation ranking.
+"""Simulation check for the isolation ranking.
 
-Rules: docs/ISOLATION_GATE_PREREG.md (fixed before the first run).
+Rules: docs/ISOLATION_GATE_SPEC.md (fixed before the first run).
 Worlds and pipeline: gnn_forecast.simulation_isolation.
 
 Outputs (in --out-dir):

@@ -18,7 +18,7 @@ baseline rollout. For each focal state f and forecast horizon h:
                across ensemble members (different embedding scales) and it
                keeps any GRU contraction at long horizons visible.
   delta_cd_z  = delta_cd / sd of the baseline cd across members at t+h.
-               Used only by the pre-registered simulation gate; it hides
+               Used only by the simulation check; it hides
                contraction because the denominator shrinks with it.
   delta_cd_fixed_centroid = change in the focal's distance to the BASELINE
                centroid (focal movement only); delta_cd minus this is the
@@ -238,7 +238,7 @@ class SweepConfig:
     # (gnn_forecast.tie_outcomes), spillover only (toggled dyads dropped from
     # both arms), with the heuristic baseline. Computed at tie_horizons only
     # (NaN elsewhere) to bound cost. calibration: "per_horizon" (walk-forward
-    # h-step probabilities; default) or "year_t" (pre-registered gate).
+    # h-step probabilities; default) or "year_t" (gate as first specified).
     tie_outcomes: bool = True
     tie_horizons: Tuple[int, ...] = (1, 5, 10)
     calibration: str = "per_horizon"
@@ -278,7 +278,7 @@ def run_isolation_sweep(
 
     long : one row per candidate x window i x focal x horizon with
            delta_cd (raw), delta_cd_z (per-horizon baseline SD; used by the
-           pre-registered gate), delta_cd_z0 (SD at the encoded year t; the
+           gate as first specified), delta_cd_z0 (SD at the encoded year t; the
            empirical ranking statistic), delta_cd_fixed_centroid (focal
            movement only), focal_move, centroid_shift, delta_aff,
            cd_base, cd_sd_base (per horizon), cd_sd_t, n_years_changed.

@@ -1,4 +1,4 @@
-# Pre-registration: isolation-ranking simulation gate
+# Specification: isolation-ranking simulation check
 
 Written 2026-11-28, committed BEFORE the gate was first run. Thresholds and
 rules below are fixed. If the gate fails, the failure stays on record and

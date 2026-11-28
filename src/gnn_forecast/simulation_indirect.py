@@ -1,7 +1,6 @@
-"""Indirect-effects simulation gate (pre-registered in
-docs/INDIRECT_GATE_PREREG.md, commit 0dbaa93, amended before any
-pre-registered run in docs/INDIRECT_GATE_PREREG_AMENDMENT.md, and
-re-specified on fresh seeds in docs/INDIRECT_GATE_AMENDMENT2.md after the
+"""Indirect-effects simulation check (specified in
+docs/INDIRECT_GATE_SPEC.md, commit 0dbaa93, amended before its first run in
+docs/INDIRECT_GATE_SPEC_AMENDMENT.md, and re-specified on fresh seeds in docs/INDIRECT_GATE_AMENDMENT2.md after the
 audit (Jared's choice, 2026-11-28). Under amendment 2: seeds 2123-2152, the
 primary statistic is d_p_layer_L0 (layer-0 partners, matching the layer-0
 truth), calibration is the pipeline default (walk-forward per horizon), and
@@ -173,7 +172,7 @@ class IndirectRow:
     closure_contrast: float
     far_median_abs: float
     closure_median_abs: float
-    # reported only: the union statistic of the original registration
+    # reported only: the union statistic of the original specification
     rho_union: float
     closure_contrast_union: float
     rho_union_xheur: float

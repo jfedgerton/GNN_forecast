@@ -20,7 +20,7 @@ against the realised ties at y+h, for y = t-15 .. t-h. Outputs are then
 h-step tie probabilities on the same footing as the heuristic baseline.
 Each fit is held fixed for edited and baseline embeddings, so only the
 embeddings move. calibration="year_t" reproduces the original behaviour
-(used by the pre-registered indirect gate).
+(used by the indirect-effects simulation check).
 
 Outcomes (per focal state f; members = COW members at t)
 --------------------------------------------------------

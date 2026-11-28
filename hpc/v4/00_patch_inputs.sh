@@ -18,6 +18,10 @@ set +u; source hpc/activate.sh; set -u
 export PYTHONHASHSEED=123
 export PYTHONPATH=/storage/group/LiberalArts/default/jfe4_collab/GNN_forecast/src:${PYTHONPATH:-}
 echo "Start: $(date)  commit: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# R: activate.sh loads r/4.3.1, whose library has no peacesciencer on Roar
+# (job 57770678 failed on this, 2026-11-28). peacesciencer 1.2.0 and the
+# tidyverse packages are in the r/4.2.1 user library, so switch for this job.
+module load r/4.2.1
 # Prechecks (re-audit): R packages new enough for cow_capitals stdate/enddate
 Rscript -e 'stopifnot(packageVersion("peacesciencer") >= "1.2.0"); library(tidyr); library(dplyr); library(readr); print(max(peacesciencer::cow_capitals$enddate, na.rm = TRUE))'
 # Inspect an existing backup before trusting it (Round-1 02b wrote before backing up)

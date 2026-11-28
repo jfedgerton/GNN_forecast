@@ -1,0 +1,252 @@
+"""Tests for the isolation-ranking sweep (scripts 18-20)."""
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+from gnn_forecast.edge_intervention import dyad_exists
+from gnn_forecast.forecast_v3 import (
+    EdgeScenarioConfig, EmbeddingGRU, rollout_forecast, run_edge_scenario_forecast,
+)
+from gnn_forecast.heterogeneous_model import HeterogeneousEncoder, HeterogeneousEncoderConfig
+from gnn_forecast.isolation_ranking import (
+    SweepConfig, build_candidates, rollout_batched, run_isolation_sweep,
+)
+from gnn_forecast.simulation_isolation import A, CC0, H, design_check, generate_world
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def world():
+    torch.manual_seed(123)
+    ds, feats = generate_world("planted", seed=999)
+    cfg = HeterogeneousEncoderConfig(relation_names=list(ds.layer_names),
+                                     raw_feat_dim=feats.num_features, identity_dim=4,
+                                     hidden_dim=16, emb_dim=8, dropout=0.0)
+    enc = HeterogeneousEncoder(ds.num_nodes, cfg).eval()
+    gru = EmbeddingGRU(emb_dim=8, hidden_dim=8).eval()
+    return ds, feats, enc, gru
+
+
+def test_rollout_batched_matches_single(world):
+    ds, feats, enc, gru = world
+    from gnn_forecast.feature_intervention import encode_history
+    emb = encode_history(enc, ds, feats.by_year)
+    ref = rollout_forecast(gru, emb, ds.years[-1] + 6, seq_len=5)
+    win = torch.stack([emb[y] for y in ds.years[-5:]], 0)
+    noise = win + 0.1
+    out = rollout_batched(gru, torch.stack([win, noise], 0), 6)
+    for k, y in enumerate(sorted(ref)):
+        assert torch.allclose(out[0, k], ref[y], atol=1e-5)
+    assert not torch.allclose(out[1, 0], ref[ds.years[-1] + 1])
+
+
+def test_sweep_matches_edge_scenario_forecast(world):
+    """One removal over t-4..t must reproduce run_edge_scenario_forecast."""
+    ds, feats, enc, gru = world
+    t = ds.years[-1]
+    cand = build_candidates(ds, [CC0 + A], n_shared_per_layer=0, n_random_per_layer=0)
+    cid = f"remove|L0|{CC0 + H}|{CC0 + A}"
+    one = cand[cand.cand_id == cid]
+    assert len(one) == 1
+    long, audit = run_isolation_sweep(enc, gru, ds, feats.by_year, one, seq_len=5,
+                                      config=SweepConfig(focal_ccodes=(CC0 + A,),
+                                                         windows=(4,), horizons=(1, 5)),
+                                      verbose=False)
+    ref = run_edge_scenario_forecast(
+        enc, gru, ds, feats,
+        EdgeScenarioConfig(label="x", focal_ccode=CC0 + A, partner_ccode=CC0 + H,
+                           layer_name="L0", operation="remove", perturb_start_year=t - 4),
+        forecast_until_year=t + 5, seq_len=5)
+    for h in (1, 5):
+        b = ref.trajectory_baseline.set_index("year").loc[t + h, "focal_centroid_dist"]
+        c = ref.trajectory_counterfactual.set_index("year").loc[t + h, "focal_centroid_dist"]
+        got = long[(long.horizon == h)]
+        assert got["delta_cd"].iloc[0] == pytest.approx(c - b, abs=1e-5)
+        assert got["cd_base"].iloc[0] == pytest.approx(b, abs=1e-5)
+    assert audit["n_years_changed"].iloc[0] == 5
+
+
+def test_candidates_are_valid_and_deterministic(world):
+    ds, _, _, _ = world
+    t = ds.years[-1]
+    c1 = build_candidates(ds, [CC0 + A], n_shared_per_layer=20, n_random_per_layer=20)
+    c2 = build_candidates(ds, [CC0 + A], n_shared_per_layer=20, n_random_per_layer=20)
+    pd.testing.assert_frame_equal(c1, c2)
+    assert c1.cand_id.is_unique
+    snap = ds.snapshots[t]
+    for r in c1.sample(60, random_state=1).itertuples():
+        ex = dyad_exists(snap.edge_indices[r.layer], r.a_idx, r.b_idx)
+        assert ex == (r.op == "remove")
+    foc = c1[c1.frame == "focal"]
+    # every A-X non-tie in every layer is listed
+    for ln in ds.layer_names:
+        n_ties = sum(dyad_exists(snap.edge_indices[ln], ds.ccode_to_idx[CC0 + A], x)
+                     for x in range(ds.num_nodes) if x != ds.ccode_to_idx[CC0 + A])
+        assert (foc.layer == ln).sum() == ds.num_nodes - 1 - n_ties
+
+
+def test_window_skips_years_where_toggle_is_noop(world):
+    ds, feats, enc, gru = world
+    t = ds.years[-1]
+    cand = build_candidates(ds, [CC0 + A], n_shared_per_layer=0, n_random_per_layer=0)
+    rem = cand[cand.op == "remove"]
+    # find a removal whose tie is absent in at least one of t-4..t-1
+    pick = None
+    for r in rem.itertuples():
+        pres = [dyad_exists(ds.snapshots[y].edge_indices[r.layer], r.a_idx, r.b_idx)
+                for y in range(t - 4, t + 1)]
+        if not all(pres):
+            pick, expect = r, pres
+            break
+    assert pick is not None
+    _, audit = run_isolation_sweep(enc, gru, ds, feats.by_year, rem[rem.cand_id == pick.cand_id],
+                                   seq_len=5, config=SweepConfig(focal_ccodes=(CC0 + A,),
+                                                                 windows=(0, 2, 4), horizons=(1,)),
+                                   verbose=False)
+    a4 = audit[audit.i == 4].iloc[0]
+    assert a4["n_years_changed"] == sum(expect)
+    assert "noop" in a4["years_skipped"]
+    assert audit[audit.i == 0].iloc[0]["n_years_changed"] == 1
+
+
+def test_window_i_cannot_exceed_gru_window(world):
+    ds, feats, enc, gru = world
+    cand = build_candidates(ds, [CC0 + A], n_shared_per_layer=0, n_random_per_layer=0).head(1)
+    with pytest.raises(ValueError):
+        run_isolation_sweep(enc, gru, ds, feats.by_year, cand, seq_len=5,
+                            config=SweepConfig(focal_ccodes=(CC0 + A,), windows=(5,)),
+                            verbose=False)
+
+
+def test_design_check_both_worlds():
+    for w in ("planted", "null"):
+        ds, _ = generate_world(w, seed=5)
+        assert design_check(ds, w)
+    ds, _ = generate_world("null", seed=5)
+    assert not design_check(ds, "planted")
+
+
+def _fake_members(tmp: Path, n: int, rng, perturb_cand: bool = False):
+    base = None
+    for m in range(n):
+        cands = pd.DataFrame({"cand_id": [f"remove|L0|{k + 100}|99" for k in range(6)]
+                              + [f"add|L0|{k + 100}|98" for k in range(6)]})
+        if perturb_cand and m == n - 1:
+            cands.loc[0, "cand_id"] = "remove|L0|177|99"
+        cands.to_csv(tmp / f"member{m}_candidates.csv", index=False)
+        rows = []
+        for cid in cands.cand_id:
+            op, ln, a, b = cid.split("|")
+            for i in (0, 2, 4):
+                for f in (2, 710):
+                    for h in (1, 5, 10):
+                        eff = 1.0 if cid == "remove|L0|100|99" else 0.0
+                        rows.append(dict(cand_id=cid, layer=ln, op=op, a_ccode=int(a),
+                                         b_ccode=int(b), frame="x", i=i, n_years_changed=i + 1,
+                                         focal_ccode=f, horizon=h, forecast_year=2016 + h,
+                                         cd_base=1.0, delta_cd=eff + rng.normal(0, .05),
+                                         delta_cd_z=eff + rng.normal(0, .05),
+                                         delta_aff=rng.normal(0, .05)))
+        pd.DataFrame(rows).to_csv(tmp / f"member{m}_sweep_long.csv.gz", index=False)
+
+
+def test_aggregate_ranks_and_flags(tmp_path):
+    rng = np.random.default_rng(123)
+    _fake_members(tmp_path, 4, rng)
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/19_aggregate_isolation_ranking.py"),
+                        "--in-dir", str(tmp_path), "--resample", "years", "--n-members", "4",
+                        "--top-k", "2", "--cow-membership", "none"],
+                       capture_output=True, text=True, env={"PYTHONPATH": str(ROOT / "src"),
+                                                            "PATH": "/usr/bin:/bin"})
+    assert r.returncode == 0, r.stderr
+    top = pd.read_csv(tmp_path / "isolation_ranking_top.csv")
+    first = top[(top.direction == "isolating") & (top.op == "remove") & (top.horizon == 10)
+                & (top.i == 4) & (top["rank"] == 1)]
+    assert set(first.cand_id) == {"remove|L0|100|99"}
+    assert (first.topk_share_isolating == 1.0).all()
+    s = pd.read_csv(tmp_path / "isolation_ranking_summary.csv.gz")
+    hit = s[(s.cand_id == "remove|L0|100|99")]
+    assert (hit.fdr_bh == 1).all()
+    assert (tmp_path / "fig_iso_top_USA_h10.png").exists()
+
+
+def test_aggregate_refuses_mismatched_candidates(tmp_path):
+    rng = np.random.default_rng(123)
+    _fake_members(tmp_path, 3, rng, perturb_cand=True)
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/19_aggregate_isolation_ranking.py"),
+                        "--in-dir", str(tmp_path), "--resample", "seed", "--n-members", "3",
+                        "--cow-membership", "none"],
+                       capture_output=True, text=True, env={"PYTHONPATH": str(ROOT / "src"),
+                                                            "PATH": "/usr/bin:/bin"})
+    assert r.returncode != 0 and "candidate sets differ" in (r.stderr + r.stdout)
+
+
+def test_gate_verdict_logic():
+    spec = importlib.util.spec_from_file_location("g20", ROOT / "scripts/20_run_isolation_gate.py")
+    g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+    rows = []
+    for w in ("planted", "null"):
+        for r in range(30):
+            for h in (5, 10):
+                good = w == "planted"
+                rows.append(dict(world=w, rep=r, seed=123 + r, design_ok=True, i=4, horizon=h,
+                                 del_ah_z=(1.0 if good else 0.1) + r * 1e-3,
+                                 del_ah_rank=1 if good else 8, n_deletions=100,
+                                 best_add_z=-1.0 if good else -0.1, best_add_is_a_core=True,
+                                 min_a_core_add_z=(-1.0 if good else -0.1) - r * 1e-3))
+    v, _ = g.verdict(pd.DataFrame(rows))
+    assert v.set_index("gate").loc["OVERALL", "result"] == "PASS"
+    df = pd.DataFrame(rows)
+    df.loc[(df.world == "planted"), "del_ah_rank"] = 10
+    v2, _ = g.verdict(df)
+    assert v2.set_index("gate").loc["OVERALL", "result"] == "FAIL"
+    assert (v2[v2.gate == "H1"]["result"] == "FAIL").all()
+
+
+def test_node_index_includes_never_tied_members():
+    from gnn_forecast.diagnostic_v3 import build_sparse_dataset, member_indices
+    d = pd.DataFrame({"source_ccode": [2, 2], "target_ccode": [20, 20], "year": [2000, 2001],
+                      "tie": [1.0, 1.0]})
+    d.attrs["observed_years"] = [2000, 2001]
+    cow = {(2, 2000), (20, 2000), (2, 2001), (20, 2001), (999, 2001), (888, 1990)}
+    ds = build_sparse_dataset({"L0": d}, year_range=(2000, 2001), cow_set=cow)
+    assert 999 in ds.ccode_to_idx and 888 not in ds.ccode_to_idx
+    assert ds.ccode_to_idx[999] in member_indices(ds, 2001)
+    old = build_sparse_dataset({"L0": d}, year_range=(2000, 2001), cow_set=cow,
+                               include_all_members=False)
+    assert 999 not in old.ccode_to_idx
+
+
+def test_pilot_measures_orientation():
+    from gnn_forecast.isolation_pilot import measures
+    torch.manual_seed(123)
+    z = torch.randn(30, 4) * 0.1 + torch.tensor([1.0, 0, 0, 0])
+    z[0] = torch.tensor([-3.0, 0, 0, 0])          # far, dissimilar outsider
+    m = measures(z, list(range(30)), [0, 1])
+    for k, v in m.items():
+        assert v[0] > v[1], k                      # positive = more isolated
+
+
+def test_pilot_scenarios_run_and_remove_all_counts(world):
+    from gnn_forecast.isolation_pilot import build_pilot_scenarios, run_pilot_scenarios
+    ds, feats, enc, gru = world
+    fa = CC0 + A
+    sc = build_pilot_scenarios(ds, [fa], n_draws=2, add_counts=(3,))
+    allrm = [s for s in sc if s["label"] == f"{fa}_remove_all_layers"][0]
+    t = ds.years[-1]; a = ds.ccode_to_idx[fa]
+    deg = sum(dyad_exists(ds.snapshots[t].edge_indices[ln], a, x)
+              for ln in ds.layer_names for x in range(ds.num_nodes) if x != a)
+    assert len(allrm["edits"]) == deg
+    d, b = run_pilot_scenarios(enc, gru, ds, feats.by_year, sc, [fa], 5, horizons=(0, 5))
+    r = d[(d.label == allrm["label"]) & (d.horizon == 0)]
+    assert (r.n_edits_applied_t == deg).all()
+    assert set(b.measure) == set(d.measure)

@@ -195,7 +195,8 @@ def main() -> None:
         d = filter_layer_to_cow(df, cow_set)
         cow_filtered[name] = d[(d["year"] >= args.start_year) & (d["year"] <= args.end_year)].copy()
     ds = build_sparse_dataset(cow_filtered, year_range=(args.start_year, args.end_year),
-                              symmetrize=not args.legacy_graph, cow_set=cow_set)
+                              symmetrize=not args.legacy_graph, cow_set=cow_set,
+                              include_all_members=not args.legacy_graph)
     if payload.get("ccode_to_idx") and payload["ccode_to_idx"] != ds.ccode_to_idx:
         raise ValueError("Encoder node index does not match the rebuilt dataset; "
                          "rebuild with the same data and year range used in training.")

@@ -1,0 +1,369 @@
+"""Isolation ranking: which tie additions or deletions most isolate (or
+integrate) each focal state in the forecast.
+
+Estimand (agreed with Jared, 2026-11-28)
+----------------------------------------
+For a candidate tie {a, b} in layer L and a window length i, toggle the
+tie in every observed year t-i..t (t = last observed year) where the
+toggle is possible, re-encode those years with the frozen R-GCN, roll
+the GRU forward from the counterfactual window, and compare with the
+baseline rollout. For each focal state f and forecast horizon h:
+
+  delta_cd   = cd_cf(f, t+h) - cd_base(f, t+h)
+               cd = Euclidean distance to the centroid of the COW members
+               of year t (the members-only centroid used throughout).
+               POSITIVE = f ends up MORE ISOLATED.
+  delta_cd_z = delta_cd / sd of the baseline cd across members at t+h
+               (comparable across focal states and horizons).
+  delta_aff  = change in the mean inner product z_f . z_j over members
+               j != f (the decoder used in training; NEGATIVE = weaker
+               forecast ties for f overall).
+
+Candidates (fixed from the data alone, so identical across ensemble
+members):
+  remove : every existing tie at t in every layer (both endpoints members
+           at t).
+  add    : every focal-X non-tie at t in every layer (frame "focal"),
+           plus, per layer, a seeded sample of non-ties between members
+           that share at least one partner in the union graph at t
+           (frame "shared") and a seeded uniform sample of member
+           non-ties (frame "random"). Non-focal additions are a SAMPLE;
+           rankings among them are rankings within the sample.
+
+Window rules (per year y in t-i..t):
+  - skipped if layer L has no data in y (coverage gap, both operations);
+  - skipped if either endpoint is not a COW member in y;
+  - skipped if the toggle is a no-op in y (removing an absent tie or
+    adding a present one).
+  n_years_changed records how many years actually changed.
+Added ties take the median positive weight of layer L in that year (1.0
+if the layer-year is empty), so a weighted layer is not given an
+unusually small or large tie.
+
+This is a model-based scenario projection, not a causal estimate.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+
+from gnn_forecast.diagnostic_v3 import MultiplexTemporalDataset, member_indices
+from gnn_forecast.edge_intervention import dyad_exists, _drop_dyads, _append_dyads
+from gnn_forecast.feature_intervention import encode_history, centroid_distance
+from gnn_forecast.forecast_v3 import EmbeddingGRU
+from gnn_forecast.heterogeneous_model import HeterogeneousEncoder
+
+SEED = 123
+
+
+# ---------------------------------------------------------------
+# Candidates
+# ---------------------------------------------------------------
+
+def _layer_dyads(ei: torch.LongTensor) -> set:
+    """Unique undirected dyads (lo, hi) in a mirrored or one-way edge index."""
+    if ei.numel() == 0:
+        return set()
+    a = ei[0].cpu().numpy(); b = ei[1].cpu().numpy()
+    keep = a != b
+    lo = np.minimum(a[keep], b[keep]); hi = np.maximum(a[keep], b[keep])
+    return set(zip(lo.tolist(), hi.tolist()))
+
+
+def build_candidates(
+    dataset: MultiplexTemporalDataset,
+    focal_ccodes: Sequence[int],
+    year: Optional[int] = None,
+    n_shared_per_layer: int = 500,
+    n_random_per_layer: int = 500,
+    seed: int = SEED,
+) -> pd.DataFrame:
+    """Candidate table, one row per (layer, a, b, op). a < b (node index).
+
+    Columns: cand_id, layer, op, a_idx, b_idx, a_ccode, b_ccode, frame.
+    Deterministic given the dataset and seed.
+    """
+    rng = np.random.default_rng(seed)
+    t = dataset.years[-1] if year is None else year
+    snap = dataset.snapshots[t]
+    members = sorted(member_indices(dataset, t))
+    mem_set = set(members)
+    focal_idx = [dataset.ccode_to_idx[c] for c in focal_ccodes if c in dataset.ccode_to_idx]
+
+    # Union graph at t, for the shared-partner frame
+    nbrs: Dict[int, set] = {m: set() for m in members}
+    layer_dy: Dict[str, set] = {}
+    for ln in dataset.layer_names:
+        dy = {(a, b) for (a, b) in _layer_dyads(snap.edge_indices[ln])
+              if a in mem_set and b in mem_set}
+        layer_dy[ln] = dy
+        for a, b in dy:
+            nbrs[a].add(b); nbrs[b].add(a)
+
+    rows: List[dict] = []
+    for ln in dataset.layer_names:
+        if not snap.layer_mask.get(ln, False):
+            continue  # no data in this layer at t: no candidates
+        dy = layer_dy[ln]
+        for a, b in sorted(dy):
+            rows.append({"layer": ln, "op": "remove", "a_idx": a, "b_idx": b,
+                         "frame": "existing"})
+        seen = set()
+        for f in focal_idx:
+            if f not in mem_set:
+                continue
+            for x in members:
+                if x == f:
+                    continue
+                p = (min(f, x), max(f, x))
+                if p in dy or p in seen:
+                    continue
+                seen.add(p)
+                rows.append({"layer": ln, "op": "add", "a_idx": p[0], "b_idx": p[1],
+                             "frame": "focal"})
+        # Shared-partner non-ties (excluding focal pairs already listed)
+        shared = []
+        for ai, a in enumerate(members):
+            na = nbrs[a]
+            if not na:
+                continue
+            for b in members[ai + 1:]:
+                p = (a, b)
+                if p in dy or p in seen:
+                    continue
+                if na & nbrs[b]:
+                    shared.append(p)
+        if shared and n_shared_per_layer > 0:
+            k = min(n_shared_per_layer, len(shared))
+            pick = rng.choice(len(shared), size=k, replace=False)
+            for q in sorted(pick.tolist()):
+                p = shared[q]; seen.add(p)
+                rows.append({"layer": ln, "op": "add", "a_idx": p[0], "b_idx": p[1],
+                             "frame": "shared"})
+        # Uniform random member non-ties
+        if n_random_per_layer > 0 and len(members) > 1:
+            m_arr = np.array(members)
+            want = n_random_per_layer
+            tries = 0
+            got = 0
+            while got < want and tries < want * 50:
+                tries += 1
+                a, b = rng.choice(m_arr, size=2, replace=False).tolist()
+                p = (min(a, b), max(a, b))
+                if p in dy or p in seen:
+                    continue
+                seen.add(p); got += 1
+                rows.append({"layer": ln, "op": "add", "a_idx": p[0], "b_idx": p[1],
+                             "frame": "random"})
+    cand = pd.DataFrame(rows, columns=["layer", "op", "a_idx", "b_idx", "frame"])
+    cand["a_ccode"] = cand["a_idx"].map(dataset.idx_to_ccode).astype(int)
+    cand["b_ccode"] = cand["b_idx"].map(dataset.idx_to_ccode).astype(int)
+    cand.insert(0, "cand_id", [f"{r.op}|{r.layer}|{r.a_ccode}|{r.b_ccode}"
+                               for r in cand.itertuples()])
+    if cand["cand_id"].duplicated().any():
+        raise RuntimeError("duplicate candidate ids")
+    return cand.reset_index(drop=True)
+
+
+# ---------------------------------------------------------------
+# Batched GRU rollout
+# ---------------------------------------------------------------
+
+def rollout_batched(
+    gru: EmbeddingGRU,
+    windows: torch.Tensor,
+    n_steps: int,
+) -> torch.Tensor:
+    """windows: [B, K, N, D] (B scenarios, K window years). Returns
+    [B, n_steps, N, D], the GRU rollout for steps 1..n_steps. Identical to
+    forecast_v3.rollout_forecast applied to each scenario separately."""
+    B, K, N, D = windows.shape
+    seq = windows.permute(0, 2, 1, 3).reshape(B * N, K, D)
+    outs = []
+    gru.eval()
+    with torch.no_grad():
+        for _ in range(n_steps):
+            pred = gru(seq)                                # [B*N, D]
+            outs.append(pred.reshape(B, N, D))
+            seq = torch.cat([seq[:, 1:, :], pred.unsqueeze(1)], dim=1)
+    return torch.stack(outs, dim=1)
+
+
+# ---------------------------------------------------------------
+# Sweep
+# ---------------------------------------------------------------
+
+@dataclass
+class SweepConfig:
+    focal_ccodes: Tuple[int, ...] = (2, 365, 710, 750)
+    windows: Tuple[int, ...] = (0, 2, 4)
+    horizons: Tuple[int, ...] = (1, 2, 3, 5, 7, 10)
+    batch_size: int = 32
+
+
+def _outcomes(z: torch.Tensor, members: List[int], focal_idx: List[int]):
+    """z: [..., N, D]. Returns (cd [..., F], cd_sd [...], aff [..., F])."""
+    mem = torch.as_tensor(members, dtype=torch.long)
+    zm = z.index_select(-2, mem)
+    centroid = zm.mean(dim=-2, keepdim=True)
+    cd_all = torch.linalg.vector_norm(z - centroid, dim=-1)        # [..., N]
+    cd_sd = cd_all.index_select(-1, mem).std(dim=-1)
+    fi = torch.as_tensor(focal_idx, dtype=torch.long)
+    cd = cd_all.index_select(-1, fi)
+    zf = z.index_select(-2, fi)                                     # [..., F, D]
+    dots = zf @ zm.transpose(-1, -2)                                # [..., F, M]
+    # exclude self (f is a member): subtract z_f.z_f and divide by M-1
+    self_dot = (zf * zf).sum(-1)
+    is_mem = torch.tensor([f in set(members) for f in focal_idx], dtype=z.dtype)
+    aff = (dots.sum(-1) - self_dot * is_mem) / (len(members) - is_mem)
+    return cd, cd_sd, aff
+
+
+def run_isolation_sweep(
+    encoder: HeterogeneousEncoder,
+    gru: EmbeddingGRU,
+    dataset: MultiplexTemporalDataset,
+    features_by_year: Dict[int, torch.Tensor],
+    candidates: pd.DataFrame,
+    seq_len: int,
+    config: SweepConfig = SweepConfig(),
+    device: Optional[torch.device] = None,
+    verbose: bool = True,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Returns (long, audit).
+
+    long : one row per candidate x window i x focal x horizon with
+           delta_cd, delta_cd_z, delta_aff, cd_base, n_years_changed.
+    audit: one row per candidate x window with years changed / skipped.
+    """
+    if device is None:
+        device = torch.device("cpu")
+    encoder = encoder.to(device).eval()
+    gru = gru.to(device).eval()
+    if max(config.windows) > seq_len - 1:
+        raise ValueError(f"window i={max(config.windows)} exceeds the GRU window "
+                         f"({seq_len} years, so i <= {seq_len - 1})")
+    years = list(dataset.years)
+    t = years[-1]
+    gru_years = years[-seq_len:]
+    if gru_years != list(range(t - seq_len + 1, t + 1)):
+        raise ValueError(f"GRU window years are not contiguous: {gru_years}")
+    max_i = max(config.windows)
+    pert_years = [y for y in gru_years if y >= t - max_i]
+    focal = [c for c in config.focal_ccodes if c in dataset.ccode_to_idx]
+    missing = [c for c in config.focal_ccodes if c not in dataset.ccode_to_idx]
+    if missing:
+        print(f"  WARNING focal ccodes not in dataset, dropped: {missing}")
+    focal_idx = [dataset.ccode_to_idx[c] for c in focal]
+    members_t = sorted(member_indices(dataset, t))
+    H = max(config.horizons)
+    hz = list(config.horizons)
+
+    base_emb = encode_history(encoder, dataset, features_by_year, device=device)
+    base_win = torch.stack([base_emb[y] for y in gru_years], dim=0)       # [K, N, D]
+    base_roll = rollout_batched(gru, base_win.unsqueeze(0).to(device), H)[0].cpu()
+    b_cd, b_sd, b_aff = _outcomes(base_roll, members_t, focal_idx)       # [H, F], [H], [H, F]
+
+    # Per-year cached inputs
+    ei_y = {y: {k: v.to(device) for k, v in dataset.snapshots[y].edge_indices.items()}
+            for y in pert_years}
+    ew_y = {y: {k: v.to(device) for k, v in dataset.snapshots[y].edge_weights.items()}
+            for y in pert_years}
+    nf_y = {y: features_by_year[y].to(device) for y in pert_years}
+    mem_y = {y: set(member_indices(dataset, y)) for y in pert_years}
+    add_w = {}
+    for y in pert_years:
+        for ln in dataset.layer_names:
+            w = ew_y[y][ln]
+            add_w[(y, ln)] = float(w.median().item()) if w.numel() > 0 else 1.0
+
+    rows_long: List[pd.DataFrame] = []
+    rows_audit: List[dict] = []
+    cand = candidates.reset_index(drop=True)
+    n = len(cand)
+    pending: List[Tuple[int, int, torch.Tensor, int]] = []   # (cand row, i, window, n_changed)
+
+    def flush():
+        if not pending:
+            return
+        W = torch.stack([p[2] for p in pending], dim=0).to(device)        # [B, K, N, D]
+        roll = rollout_batched(gru, W, H).cpu()                             # [B, H, N, D]
+        cd, sd, aff = _outcomes(roll, members_t, focal_idx)                # [B,H,F], [B,H], [B,H,F]
+        B = len(pending); F = len(focal); nH = len(hz)
+        hk = np.array(hz) - 1
+        d_cd = (cd[:, hk, :] - b_cd[hk].unsqueeze(0)).numpy()            # [B, nH, F]
+        d_aff = (aff[:, hk, :] - b_aff[hk].unsqueeze(0)).numpy()
+        sdv = b_sd[hk].numpy()                                             # [nH]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            d_z = np.where(sdv[None, :, None] > 0, d_cd / sdv[None, :, None], np.nan)
+        ci_arr = np.array([p[0] for p in pending]); i_arr = np.array([p[1] for p in pending])
+        nch_arr = np.array([p[3] for p in pending])
+        rep = nH * F
+        sub = cand.iloc[np.repeat(ci_arr, rep)]
+        rows_long.append(pd.DataFrame({
+            "cand_id": sub["cand_id"].values, "layer": sub["layer"].values,
+            "op": sub["op"].values, "a_ccode": sub["a_ccode"].values,
+            "b_ccode": sub["b_ccode"].values, "frame": sub["frame"].values,
+            "i": np.repeat(i_arr, rep), "n_years_changed": np.repeat(nch_arr, rep),
+            "focal_ccode": np.tile(np.array(focal), B * nH),
+            "horizon": np.tile(np.repeat(np.array(hz), F), B),
+            "forecast_year": t + np.tile(np.repeat(np.array(hz), F), B),
+            "cd_base": np.tile(b_cd[hk].numpy().reshape(-1), B),
+            "delta_cd": d_cd.reshape(-1), "delta_cd_z": d_z.reshape(-1),
+            "delta_aff": d_aff.reshape(-1),
+        }))
+        pending.clear()
+
+    for ci in range(n):
+        r = cand.iloc[ci]
+        a, b, ln, op = int(r.a_idx), int(r.b_idx), r.layer, r.op
+        cf_year: Dict[int, torch.Tensor] = {}
+        changed, skipped = [], []
+        for y in pert_years:
+            snap = dataset.snapshots[y]
+            if not snap.layer_mask.get(ln, False):
+                skipped.append((y, "no_layer_data")); continue
+            if a not in mem_y[y] or b not in mem_y[y]:
+                skipped.append((y, "not_member")); continue
+            ei_l, ew_l = ei_y[y][ln], ew_y[y][ln]
+            present = dyad_exists(ei_l, a, b)
+            if (op == "remove" and not present) or (op == "add" and present):
+                skipped.append((y, "noop")); continue
+            if op == "remove":
+                new_ei, new_ew = _drop_dyads(ei_l, ew_l, [(a, b)], device)
+            else:
+                new_ei, new_ew = _append_dyads(ei_l, ew_l, [(a, b)], device,
+                                               weight=add_w[(y, ln)])
+            mod_ei = dict(ei_y[y]); mod_ew = dict(ew_y[y])
+            mod_ei[ln] = new_ei; mod_ew[ln] = new_ew
+            with torch.no_grad():
+                cf_year[y] = encoder(nf_y[y], mod_ei, mod_ew, dict(snap.layer_mask)).detach().cpu()
+            changed.append(y)
+        for i in config.windows:
+            yrs = [y for y in changed if y >= t - i]
+            rows_audit.append({
+                "cand_id": r.cand_id, "i": i, "n_years_changed": len(yrs),
+                "years_changed": " ".join(map(str, yrs)),
+                "years_skipped": " ".join(f"{y}:{why}" for y, why in skipped if y >= t - i),
+            })
+            if not yrs:
+                continue   # nothing changed in this window: no row (audited)
+            win = base_win.clone()
+            for k, y in enumerate(gru_years):
+                if y in yrs:
+                    win[k] = cf_year[y]
+            pending.append((ci, i, win, len(yrs)))
+        if len(pending) >= config.batch_size:
+            flush()
+        if verbose and (ci + 1) % 500 == 0:
+            print(f"    {ci + 1}/{n} candidates")
+    flush()
+    long = pd.concat(rows_long, ignore_index=True) if rows_long else pd.DataFrame()
+    if len(long):
+        fc = long["focal_ccode"].astype(int)
+        long["touches_focal"] = (long["a_ccode"] == fc) | (long["b_ccode"] == fc)
+    return long, pd.DataFrame(rows_audit)

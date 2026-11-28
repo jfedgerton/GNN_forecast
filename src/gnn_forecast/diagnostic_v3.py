@@ -231,17 +231,26 @@ def build_sparse_dataset(
     year_range: Optional[Tuple[int, int]] = None,
     symmetrize: bool = True,
     cow_set: Optional[set] = None,
+    include_all_members: bool = True,
 ) -> MultiplexTemporalDataset:
     """Build a MultiplexTemporalDataset from sparse layer DataFrames.
 
     Self-contained — doesn't go through multiplex_data.build_multiplex_dataset
     so we can keep that file untouched.
     """
-    # Universe of countries
+    # Universe of countries. Decision 2026-11-28 (Jared): when cow_set is
+    # given, every COW member in the year range is a node, including states
+    # that are never tied in any layer, so isolates count in the members-only
+    # centroid and as AUC negatives. include_all_members=False restores the
+    # old ever-tied universe (for scoring pre-2026-11-28 encoders only).
     all_ccodes: set[int] = set()
     for df in layer_dfs.values():
-        all_ccodes |= set(df["source_ccode"].unique())
-        all_ccodes |= set(df["target_ccode"].unique())
+        all_ccodes |= set(int(c) for c in df["source_ccode"].unique())
+        all_ccodes |= set(int(c) for c in df["target_ccode"].unique())
+    if cow_set is not None and include_all_members:
+        lo_y = year_range[0] if year_range is not None else -10**9
+        hi_y = year_range[1] if year_range is not None else 10**9
+        all_ccodes |= {int(c) for (c, y) in cow_set if lo_y <= int(y) <= hi_y}
     sorted_ccodes = sorted(all_ccodes)
     ccode_to_idx = {cc: i for i, cc in enumerate(sorted_ccodes)}
     idx_to_ccode = {i: cc for cc, i in ccode_to_idx.items()}

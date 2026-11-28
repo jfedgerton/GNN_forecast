@@ -1,0 +1,60 @@
+#!/usr/bin/env Rscript
+# Conflict forecast outcome (Jared, 2026-11-28): dyadic MID onset with the
+# standard dyadic covariates, for the M0/M1/M2 comparison in script 26.
+# Runs on Roar with module r/4.2.1 (peacesciencer 1.2.0 in the user library).
+#
+# Output: data/processed/conflict_dyads.csv, one row per undirected COW
+# dyad-year 1946-2016 (ccode1 < ccode2):
+#   gmlmidonset, gmlmidongoing   GML MID onset / ongoing in that year
+#   contig                        direct contiguity (land or <= 400 miles water)
+#   lcapdist                      log capital distance
+#   cinc_ratio                    max(cinc) / (cinc1 + cinc2)  (power preponderance)
+#   alliance                      any COW alliance (defense, neutrality, entente)
+#   joint_dem                     both v2x_polyarchy >= 0.5
+#   major                         at least one COW major power
+#   peaceyrs                      years since the dyad's last MID onset (or since 1946)
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(readr)
+  library(peacesciencer)
+})
+
+out <- "data/processed/conflict_dyads.csv"
+
+dy <- create_dyadyears(system = "cow", directed = FALSE, subset_years = 1946:2016) %>%
+  add_gml_mids(keep = NULL) %>%
+  add_contiguity() %>%
+  add_capital_distance() %>%
+  add_nmc() %>%
+  add_cow_alliance() %>%
+  add_democracy() %>%
+  add_cow_majors()
+
+dy <- dy %>%
+  transmute(
+    year, ccode1 = as.integer(ccode1), ccode2 = as.integer(ccode2),
+    gmlmidonset = as.integer(gmlmidonset), gmlmidongoing = as.integer(gmlmidongoing),
+    contig = as.integer(conttype %in% 1:5),
+    lcapdist = log1p(capdist),
+    cinc_ratio = pmax(cinc1, cinc2) / (cinc1 + cinc2),
+    alliance = as.integer(pmax(cow_defense, cow_neutral, cow_entente, na.rm = TRUE) > 0),
+    joint_dem = as.integer(v2x_polyarchy1 >= 0.5 & v2x_polyarchy2 >= 0.5),
+    major = as.integer(cowmaj1 == 1 | cowmaj2 == 1)
+  ) %>%
+  arrange(ccode1, ccode2, year) %>%
+  group_by(ccode1, ccode2) %>%
+  mutate(
+    last_onset = cummax(ifelse(gmlmidonset == 1, year, 1945L)),
+    # years since the last onset BEFORE this year (lag, so onset years do not reset to 0)
+    peaceyrs = year - lag(last_onset, default = 1945L)
+  ) %>%
+  ungroup() %>%
+  select(-last_onset)
+
+stopifnot(all(dy$ccode1 < dy$ccode2))
+write_csv(dy, out)
+cat("wrote", nrow(dy), "dyad-years to", out, "\n")
+print(dy %>% summarise(onset_rate = mean(gmlmidonset, na.rm = TRUE),
+                       last_year_with_onset = max(year[gmlmidonset == 1], na.rm = TRUE),
+                       na_cinc = mean(is.na(cinc_ratio)), na_dem = mean(is.na(joint_dem))))
